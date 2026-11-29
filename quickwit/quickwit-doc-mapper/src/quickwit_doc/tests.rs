@@ -105,15 +105,19 @@ fn batch_shares_entries_and_rolls_back_errors() -> anyhow::Result<()> {
     let lens: Vec<usize> = batch.docs.iter().map(|(len, _)| *len).collect();
     assert_eq!(lens, [first.len(), second.len(), 300, 3]);
     let doc_obj = |idx: usize| decode_root_object(batch.data.nodes.get(batch.docs[idx].1));
-    let tag_id = doc_obj(0).entries().next().unwrap().0;
-    let tag = QuickwitLeafValue::String(tag_id);
-    assert!(matches!(doc_obj(1).get("value", &batch.data.dictionary), Some(Leaf(v)) if v == tag));
-    assert!(matches!(doc_obj(2).get("value", &batch.data.dictionary), Some(Leaf(v)) if v == tag));
-    assert!(matches!(
-        doc_obj(3).get("plain_text", &batch.data.dictionary),
-        Some(Leaf(v)) if v == tag
-    ));
-    assert_eq!(doc_obj(1).entries().next().unwrap().0, 1);
+    let dict = &batch.data.dictionary;
+    // Object keys are deduplicated and rejected parses roll back their keys.
+    assert!(dict.lookup_key_id("secret").is_none());
+    let value_key_id = doc_obj(1).entries().next().unwrap().0;
+    assert_eq!(doc_obj(2).entries().next().unwrap().0, value_key_id);
+    assert_eq!(dict.get_str(value_key_id), "value");
+    // String values are appended without hash-table deduplication.
+    for (idx, key) in [(1, "value"), (2, "value"), (3, "plain_text")] {
+        let Some(Leaf(QuickwitLeafValue::String(val_id))) = doc_obj(idx).get(key, dict) else {
+            panic!("expected string value for doc {idx}.{key}");
+        };
+        assert_eq!(dict.get_str(val_id), "tag");
+    }
 
     // Rejected mapping rolls back only newly interned binary entries.
     let mapper: DocMapper = serde_json::from_value(json!({"field_mappings":[
@@ -358,15 +362,15 @@ fn stored_source_dynamic_concatenate_and_batch_dedup() -> anyhow::Result<()> {
     let (p2, second) = mapped.next().unwrap().1?;
     let (base64, hex) = (decoded(&first), decoded(&second));
     assert_eq!(base64, [b"\x00\xff\x80".as_slice(), "café".as_bytes(), b""]);
-    for (&left, right) in base64.iter().zip(hex) {
-        assert!(std::ptr::eq(left, right));
-    }
-    let (key, _) = second
-        .as_object()
-        .iter(second.dictionary())
-        .find(|(key, _)| *key == "café")
-        .unwrap();
-    assert!(std::ptr::eq(key.as_bytes(), base64[1]));
+    assert_eq!(base64, hex);
+    let user_key = |doc: &QuickwitDoc| {
+        doc.as_object()
+            .iter(doc.dictionary())
+            .find(|(key, _)| *key == "user")
+            .unwrap()
+            .0
+    };
+    assert!(std::ptr::eq(user_key(&first), user_key(&second)));
 
     for ((partition, doc), input) in [(p1, first), (p2, second)].iter().zip(&inputs) {
         let (expected_partition, expected_doc) = mapper.doc_from_json_str(input)?;

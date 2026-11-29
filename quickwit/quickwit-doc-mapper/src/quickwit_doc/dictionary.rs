@@ -25,10 +25,6 @@ const MAX_SLABS: usize = 1 << (32 - SLAB_BITS);
 const INITIAL_SLAB_CAPACITY: usize = 4 * 1024;
 const LONG_LEN_TAG: u8 = 0x80;
 
-/// String values longer than this are appended without hash-table deduplication.
-/// Object keys are always interned so duplicate-key resolution remains exact.
-const MAX_INTERNED_VALUE_LEN: usize = 256;
-
 /// Opaque 32-bit handle to a contiguous slice stored in [`ByteSlabs`].
 /// Encodes `(slab_idx << SLAB_BITS) | offset_in_slab`; `u32::MAX` denotes the empty slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,13 +140,13 @@ impl ByteSlabs {
     }
 }
 
-/// Stores the bytes for a batch. Field names, short text, decoded binary data, and IP addresses
-/// share an ID when their bytes match.
+/// Stores bytes for a flush window. Object keys are deduplicated in `lookup`; string values,
+/// decoded binary data, and IP addresses are appended without hash-table deduplication.
 #[derive(Clone, Debug, Default)]
 pub struct ByteDictionary {
     bytes: ByteSlabs,
     entries: Vec<SlabSlice>,
-    // Indexes interned entries for deduplication and O(1) key-ID lookup.
+    // Indexes interned object keys for deduplication and O(1) key-ID lookup.
     lookup: HashTable<u32>,
 }
 
@@ -209,15 +205,11 @@ impl ByteDictionary {
     }
 
     pub(super) fn intern_value_str(&mut self, text: &str) -> Result<u32, &'static str> {
-        if text.len() <= MAX_INTERNED_VALUE_LEN {
-            self.intern_entry(text.as_bytes())
-        } else {
-            self.append_entry(text.as_bytes())
-        }
+        self.append_entry(text.as_bytes())
     }
 
     pub(crate) fn intern(&mut self, bytes: &[u8]) -> Result<u32, &'static str> {
-        self.intern_entry(bytes)
+        self.append_entry(bytes)
     }
 
     fn append_entry(&mut self, bytes: &[u8]) -> Result<u32, &'static str> {
