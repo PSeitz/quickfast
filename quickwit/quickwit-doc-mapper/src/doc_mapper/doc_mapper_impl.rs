@@ -502,6 +502,7 @@ impl DocMapper {
         if let Some(field) = self.document_size_field {
             bindings.bind_computed(field, QuickwitLeafValue::U64(document_len));
         }
+        bindings.sort_by_field();
         Ok(bindings)
     }
 
@@ -518,7 +519,13 @@ impl DocMapper {
                     .bindings
                     .bind_computed(FIELD_PRESENCE_FIELD, QuickwitLeafValue::U64(hash));
             }
+            mapped.bindings.sort_by_field();
         }
+    }
+
+    #[inline]
+    pub(crate) fn schema_ref(&self) -> &Schema {
+        &self.schema
     }
 
     /// Parses a JSON byte slice into a tantivy [`Document`].

@@ -495,3 +495,124 @@ fn mapped_iterators_report_exact_size() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn quickwit_doc_dict_encoded_docstore_parity() -> anyhow::Result<()> {
+    let mapper: DocMapper = serde_json::from_value(json!({
+        "mode": "dynamic",
+        "field_mappings": [
+            {"name": "Timestamp", "type": "datetime", "fast": true},
+            {"name": "SeverityNumber", "type": "u64", "fast": true},
+            {"name": "SeverityText", "type": "text", "tokenizer": "raw"},
+            {"name": "ServiceName", "type": "text", "tokenizer": "raw"},
+            {"name": "Body", "type": "text"},
+            {"name": "Tags", "type": "array<text>", "tokenizer": "raw"},
+            {"name": "nested", "type": "object", "field_mappings": [
+                {"name": "mapped", "type": "u64"}
+            ]}
+        ]
+    }))?;
+    let schema = mapper.schema();
+
+    let inputs: Vec<String> = (0..120)
+        .map(|i| {
+            let extra = match i % 4 {
+                0 => json!({
+                    "TraceId": format!("trace-{i:032}"),
+                    "SpanId": format!("span-{i:016}"),
+                    "ResourceAttributes": {
+                        "k8s.pod.name": format!("pod-{}", i % 5),
+                        "k8s.namespace": "prod",
+                        "single_arr": ["solo"],
+                        "empty_arr": [],
+                        "ts_str": "2024-05-01T12:00:00Z"
+                    },
+                    "nested": {"mapped": i, "dyn_key": format!("dk-{}", i % 3)}
+                }),
+                1 => json!({
+                    "TraceId": format!("trace-{i:032}"),
+                    "SpanId": format!("span-{i:016}"),
+                    "ResourceAttributes": {
+                        "k8s.pod.name": format!("pod-{}", i % 5),
+                        "labels": ["a", "b", "c"],
+                        "nested_objs": [{"x": 1}, {"y": "z"}]
+                    }
+                }),
+                2 => json!({
+                    "TraceId": format!("trace-{i:032}"),
+                    "empty_obj": {},
+                    "flag": i % 2 == 0,
+                    "nothing": null
+                }),
+                _ => json!({
+                    "TraceId": format!("trace-{i:032}"),
+                    "SpanId": format!("span-{i:016}")
+                }),
+            };
+            let mut obj = extra.as_object().unwrap().clone();
+            obj.insert("Timestamp".to_string(), json!(1_700_000_000i64 + i));
+            obj.insert("SeverityNumber".to_string(), json!(9u64));
+            obj.insert("SeverityText".to_string(), json!("INFO"));
+            obj.insert(
+                "ServiceName".to_string(),
+                json!(if i % 2 == 0 { "checkout" } else { "billing" }),
+            );
+            obj.insert("Body".to_string(), json!(format!("request handled #{i}")));
+            if i % 3 == 0 {
+                obj.insert("Tags".to_string(), json!(["t1", "t2"]));
+            } else {
+                obj.insert("Tags".to_string(), json!(["t1"]));
+            }
+            serde_json::Value::Object(obj).to_string()
+        })
+        .collect();
+
+    let mut batch = QuickwitDocBatch::default();
+    for input in &inputs {
+        batch.parse(input.as_bytes())?;
+    }
+    let docs: Vec<QuickwitDoc> = batch
+        .map(&mapper)
+        .map(|(_, res)| res.map(|(_, doc)| doc))
+        .collect::<Result<_, _>>()?;
+
+    let mut fast_path_hits = 0usize;
+    for doc in &docs {
+        if doc.for_each_stored_path(&schema, &mut |_, _| {}) {
+            fast_path_hits += 1;
+        }
+    }
+    assert!(
+        fast_path_hits >= 60,
+        "expected fast path hits for standard docs, got {fast_path_hits}"
+    );
+
+    let settings = tantivy::IndexSettings {
+        docstore_version: tantivy::store::DocStoreVersion::DictEncoded,
+        docstore_blocksize: 4_096,
+        ..Default::default()
+    };
+    let mut writer = tantivy::IndexBuilder::new()
+        .schema(schema.clone())
+        .settings(settings)
+        .single_segment_index_writer(tantivy::directory::RamDirectory::create(), 15_000_000)?;
+    for doc in docs {
+        writer.add_document(doc)?;
+    }
+    let index = writer.finalize()?;
+    let reader = index.reader()?;
+    let searcher = reader.searcher();
+    assert_eq!(searcher.num_docs(), inputs.len() as u64);
+
+    for (doc_id, input) in inputs.iter().enumerate() {
+        let actual: tantivy::TantivyDocument =
+            searcher.doc(tantivy::DocAddress::new(0, doc_id as u32))?;
+        let (_, expected) = mapper.doc_from_json_str(input)?;
+        assert_eq!(
+            named_fields(&actual, &schema),
+            named_fields(&expected, &schema),
+            "mismatch at doc_id={doc_id}"
+        );
+    }
+    Ok(())
+}

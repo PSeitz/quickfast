@@ -167,6 +167,12 @@ impl QuickwitDocBatch {
                         bindings,
                     };
                     mapper.add_field_presence(&self.data, &mut doc);
+                    self.data.stored_paths.register_doc(
+                        self.data.nodes.get(doc_slice),
+                        &doc.bindings,
+                        &self.data.dictionary,
+                        mapper.schema_ref(),
+                    );
                     (partition, doc)
                 });
             results.push((len, result));

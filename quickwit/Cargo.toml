@@ -372,7 +372,7 @@ quickwit-telemetry-exporters = { path = "quickwit-telemetry-exporters" }
 quickwit-transport = { path = "quickwit-transport" }
 
 # Tantivy branch requiring ExactSizeIterator on Value::ArrayIter / ObjectIter.
-tantivy = { git = "https://github.com/PSeitz/tantivy", rev = "66b9425f4f15153a684259a3a0c3f4045231978b", default-features = false, features = [
+tantivy = { git = "https://github.com/PSeitz/tantivy", rev = "1d8ce8d0c7317df1b06f8510acb3741af1cfe6d0", default-features = false, features = [
   "jitexpr",
   "lz4-compression",
   "mmap",
@@ -381,7 +381,7 @@ tantivy = { git = "https://github.com/PSeitz/tantivy", rev = "66b9425f4f15153a68
   "columnar-zstd-compression",
 ] }
 # Must stay on the same rev as `tantivy`.
-tantivy-common = { git = "https://github.com/PSeitz/tantivy", rev = "66b9425f4f15153a684259a3a0c3f4045231978b" }
+tantivy-common = { git = "https://github.com/PSeitz/tantivy", rev = "1d8ce8d0c7317df1b06f8510acb3741af1cfe6d0" }
 tantivy-fst = "0.5"
 
 # This is actually not used directly the goal is to fix the version

@@ -102,12 +102,20 @@ impl IndexedSplitBuilder {
         let docstore_compression = Compressor::Zstd(ZstdCompressor {
             compression_level: Some(indexing_settings.docstore_compression_level),
         });
+        let docstore_version = if indexing_settings.docstore_dict_encoded
+            || quickwit_common::get_bool_from_env("QW_DOCSTORE_DICT_ENCODED", false)
+        {
+            tantivy::store::DocStoreVersion::DictEncoded
+        } else {
+            tantivy::store::DocStoreVersion::V2
+        };
         let index_settings = IndexSettings {
             sort_by_field: None,
             docstore_blocksize: indexing_settings.docstore_blocksize,
             docstore_compression,
             docstore_compress_dedicated_thread: true,
             manual_doc_id_mapping: false,
+            docstore_version,
         };
         let doc_clusterer_opt = clustering_config.map(DocClusterer::new).transpose()?;
         let index_builder = IndexBuilder::new()

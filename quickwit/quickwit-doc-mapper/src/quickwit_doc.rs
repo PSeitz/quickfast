@@ -25,6 +25,7 @@
 
 mod dictionary;
 mod parse;
+mod stored_paths;
 mod tantivy_document;
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,7 @@ pub use dictionary::ByteDictionary;
 use dictionary::{ByteSlabs, SlabSlice};
 pub use parse::QuickwitDocBatch;
 use serde_json::Number;
+use stored_paths::StoredPathTable;
 pub(crate) use tantivy_document::FieldBindings;
 pub use tantivy_document::{MappedFields, MappedValue};
 
@@ -68,6 +70,7 @@ pub(crate) fn read_u32(bytes: &[u8]) -> u32 {
 pub struct QuickwitDocData {
     pub(crate) dictionary: ByteDictionary,
     pub(crate) nodes: ByteSlabs,
+    pub(crate) stored_paths: StoredPathTable,
 }
 
 impl QuickwitDocData {
@@ -79,7 +82,10 @@ impl QuickwitDocData {
 
     /// Retained heap bytes across the dictionary (including lookup table) and node buffer.
     pub fn mem_usage(&self) -> usize {
-        std::mem::size_of::<Self>() + self.dictionary.mem_usage() + self.nodes.mem_usage()
+        std::mem::size_of::<Self>()
+            + self.dictionary.mem_usage()
+            + self.nodes.mem_usage()
+            + self.stored_paths.mem_usage()
     }
 
     /// Returns `true` if no document nodes have been encoded into this buffer.

@@ -14,11 +14,12 @@
 
 use std::slice;
 
-use tantivy::schema::document::{ReferenceValue, ReferenceValueLeaf};
-use tantivy::schema::{Document, Field, Value};
+use tantivy::schema::document::{PathItem, ReferenceValue, ReferenceValueLeaf};
+use tantivy::schema::{Document, Field, Schema, Value};
 use tantivy::time::format_description::well_known::Rfc3339;
 use tantivy::time::{OffsetDateTime, UtcOffset};
 
+use super::stored_paths::StoredPathTable;
 use super::{
     ByteDictionary, QuickwitArray, QuickwitDoc, QuickwitLeafValue, QuickwitObject, QuickwitValue,
     decode_value, read_u32,
@@ -32,7 +33,7 @@ pub(crate) struct FieldBindings {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Binding {
+pub(super) enum Binding {
     Original { offset: u32, is_json: bool },
     Computed(QuickwitLeafValue),
     Dynamic,
@@ -40,7 +41,7 @@ enum Binding {
 
 /// Pre-order entry describing a `_dynamic` projection over `BatchData::nodes`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DynamicEntry {
+pub(super) enum DynamicEntry {
     /// Whole `(key_id, value)` starting at `entry_offset` in `BatchData::nodes`.
     Whole(u32),
     /// `(key_id, partial_object)` whose children occupy the next `subtree_len` entries.
@@ -91,6 +92,20 @@ impl FieldBindings {
         if !self.dynamic.is_empty() {
             self.values.push((field, Binding::Dynamic));
         }
+    }
+
+    pub(crate) fn sort_by_field(&mut self) {
+        self.values.sort_by_key(|(field, _)| *field);
+    }
+
+    #[inline]
+    pub(super) fn values(&self) -> &[(Field, Binding)] {
+        &self.values
+    }
+
+    #[inline]
+    pub(super) fn dynamic(&self) -> &[DynamicEntry] {
+        &self.dynamic
     }
 
     pub(crate) fn mem_usage(&self) -> usize {
@@ -164,6 +179,8 @@ impl Document for QuickwitDoc {
     type Value<'a> = MappedValue<'a>;
     type FieldsValuesIter<'a> = MappedFields<'a>;
 
+    const FIELDS_SORTED: bool = true;
+
     fn iter_fields_and_values(&self) -> Self::FieldsValuesIter<'_> {
         MappedFields {
             nodes: self.data.nodes.get(self.doc_slice),
@@ -172,6 +189,214 @@ impl Document for QuickwitDoc {
             bindings: self.bindings.values.iter(),
         }
     }
+
+    #[inline]
+    fn resolve_stored_path(&self, path_id: u32) -> Option<&[u8]> {
+        self.data.stored_paths.get(path_id)
+    }
+
+    fn for_each_stored_path(
+        &self,
+        schema: &Schema,
+        emit: &mut impl FnMut(u32, PathItem<'_>),
+    ) -> bool {
+        let doc_nodes = self.data.nodes.get(self.doc_slice);
+        let dictionary = &self.data.dictionary;
+        let stored_paths = &self.data.stored_paths;
+        let values = self.bindings.values();
+        let mut idx = 0;
+
+        while idx < values.len() {
+            let field = values[idx].0;
+            let mut end = idx + 1;
+            while end < values.len() && values[end].0 == field {
+                end += 1;
+            }
+            if !schema.get_field_entry(field).is_stored() {
+                idx = end;
+                continue;
+            }
+            let Some(field_path_id) = stored_paths.lookup_field(field) else {
+                return false;
+            };
+
+            if end - idx > 1 {
+                for &(_, binding) in &values[idx..end] {
+                    let leaf = match binding {
+                        Binding::Computed(leaf) => tantivy_leaf(leaf, dictionary),
+                        Binding::Original { offset, is_json } => {
+                            let (value, _) = decode_value(&doc_nodes[offset as usize..], offset);
+                            let QuickwitValue::Leaf(leaf) = value else {
+                                return false;
+                            };
+                            let leaf = tantivy_leaf(leaf, dictionary);
+                            if is_json { json_leaf(leaf) } else { leaf }
+                        }
+                        Binding::Dynamic => return false,
+                    };
+                    emit(field_path_id, PathItem::Leaf(leaf));
+                }
+            } else {
+                match values[idx].1 {
+                    Binding::Computed(leaf) => {
+                        emit(
+                            field_path_id,
+                            PathItem::Leaf(tantivy_leaf(leaf, dictionary)),
+                        );
+                    }
+                    Binding::Original { offset, is_json } => {
+                        let (value, _) = decode_value(&doc_nodes[offset as usize..], offset);
+                        match value {
+                            QuickwitValue::Leaf(leaf) => {
+                                let leaf = tantivy_leaf(leaf, dictionary);
+                                let leaf = if is_json { json_leaf(leaf) } else { leaf };
+                                emit(field_path_id, PathItem::Leaf(leaf));
+                            }
+                            QuickwitValue::Object(object) if object.len() > 0 => {
+                                if !emit_object_paths(
+                                    field_path_id,
+                                    object,
+                                    is_json,
+                                    dictionary,
+                                    stored_paths,
+                                    emit,
+                                ) {
+                                    return false;
+                                }
+                            }
+                            QuickwitValue::Object(_) | QuickwitValue::Array(_) => return false,
+                        }
+                    }
+                    Binding::Dynamic => {
+                        if !emit_dynamic_paths(
+                            field_path_id,
+                            self.bindings.dynamic(),
+                            doc_nodes,
+                            dictionary,
+                            stored_paths,
+                            emit,
+                        ) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            idx = end;
+        }
+        true
+    }
+}
+
+fn emit_nested_value<'a>(
+    path_id: u32,
+    value: QuickwitValue<'a>,
+    is_json: bool,
+    dictionary: &'a ByteDictionary,
+    stored_paths: &StoredPathTable,
+    emit: &mut impl FnMut(u32, PathItem<'a>),
+) -> bool {
+    match value {
+        QuickwitValue::Leaf(leaf) => {
+            let leaf = tantivy_leaf(leaf, dictionary);
+            let leaf = if is_json { json_leaf(leaf) } else { leaf };
+            emit(path_id, PathItem::Leaf(leaf));
+            true
+        }
+        QuickwitValue::Array(array) => {
+            for elem in array.iter() {
+                if !matches!(elem, QuickwitValue::Leaf(_)) {
+                    return false;
+                }
+            }
+            emit(path_id, PathItem::Array(array.len()));
+            for elem in array.iter() {
+                let QuickwitValue::Leaf(leaf) = elem else {
+                    unreachable!("validated all array elements are leaves");
+                };
+                let leaf = tantivy_leaf(leaf, dictionary);
+                let leaf = if is_json { json_leaf(leaf) } else { leaf };
+                emit(path_id, PathItem::Leaf(leaf));
+            }
+            true
+        }
+        QuickwitValue::Object(object) if object.len() > 0 => {
+            emit_object_paths(path_id, object, is_json, dictionary, stored_paths, emit)
+        }
+        QuickwitValue::Object(_) => false,
+    }
+}
+
+fn emit_object_paths<'a>(
+    parent_path_id: u32,
+    object: QuickwitObject<'a>,
+    is_json: bool,
+    dictionary: &'a ByteDictionary,
+    stored_paths: &StoredPathTable,
+    emit: &mut impl FnMut(u32, PathItem<'a>),
+) -> bool {
+    for (key_id, value) in object.iter_ids() {
+        let Some(child_path_id) = stored_paths.lookup_child(parent_path_id, key_id) else {
+            return false;
+        };
+        if !emit_nested_value(
+            child_path_id,
+            value,
+            is_json,
+            dictionary,
+            stored_paths,
+            emit,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn emit_dynamic_paths<'a>(
+    parent_path_id: u32,
+    mut entries: &[DynamicEntry],
+    doc_nodes: &'a [u8],
+    dictionary: &'a ByteDictionary,
+    stored_paths: &StoredPathTable,
+    emit: &mut impl FnMut(u32, PathItem<'a>),
+) -> bool {
+    while let Some((&entry, rest)) = entries.split_first() {
+        match entry {
+            DynamicEntry::Whole(entry_offset) => {
+                let key_id = read_u32(&doc_nodes[entry_offset as usize..]);
+                let Some(child_path_id) = stored_paths.lookup_child(parent_path_id, key_id) else {
+                    return false;
+                };
+                let val_offset = entry_offset + 4;
+                let (value, _) = decode_value(&doc_nodes[val_offset as usize..], val_offset);
+                if !emit_nested_value(child_path_id, value, true, dictionary, stored_paths, emit) {
+                    return false;
+                }
+                entries = rest;
+            }
+            DynamicEntry::PartialObject {
+                key_id,
+                subtree_len,
+            } => {
+                let Some(child_path_id) = stored_paths.lookup_child(parent_path_id, key_id) else {
+                    return false;
+                };
+                let len = subtree_len as usize;
+                if !emit_dynamic_paths(
+                    child_path_id,
+                    &rest[..len],
+                    doc_nodes,
+                    dictionary,
+                    stored_paths,
+                    emit,
+                ) {
+                    return false;
+                }
+                entries = &rest[len..];
+            }
+        }
+    }
+    true
 }
 
 /// Tantivy's view of a mapped field. Typed fields keep their exact mapped type; JSON fields

@@ -75,6 +75,10 @@ pub struct IndexingSettings {
     #[schema(default = 1_000_000)]
     #[serde(default = "IndexingSettings::default_docstore_blocksize")]
     pub docstore_blocksize: usize,
+    /// When true, write docstore blocks using Tantivy's shape-grouped
+    /// `DocStoreVersion::DictEncoded` format instead of row-oriented `V2`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub docstore_dict_encoded: bool,
     /// The merge policy aims to eventually produce mature splits that have a larger size but
     /// are within close range of `split_num_docs_target`.
     ///
@@ -115,6 +119,7 @@ impl Default for IndexingSettings {
         Self {
             docstore_blocksize: Self::default_docstore_blocksize(),
             docstore_compression_level: Self::default_docstore_compression_level(),
+            docstore_dict_encoded: false,
             split_num_docs_target: Self::default_split_num_docs_target(),
             merge_policy: MergePolicyConfig::default(),
             resources: IndexingResources::default(),
