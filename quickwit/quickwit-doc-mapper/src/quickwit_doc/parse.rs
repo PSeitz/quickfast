@@ -42,7 +42,7 @@ pub struct QuickwitDocBatch {
     node_scratch: Vec<u8>,
     simd_buffers: Buffers,
     tape: Tape<'static>,
-    key_scratch: Vec<u64>,
+    key_scratch: Vec<(u64, u32)>,
 }
 
 impl Default for QuickwitDocBatch {
@@ -89,8 +89,10 @@ impl QuickwitDocBatch {
             &mut self.node_scratch,
             text.len(),
             |dictionary, out| {
-                let key = dictionary.intern_str("plain_text").map_err(Error::custom)?;
-                let val = dictionary.intern_value_str(text).map_err(Error::custom)?;
+                let (key, key_ord) = dictionary.intern_key("plain_text").map_err(Error::custom)?;
+                let val = dictionary
+                    .intern_value_str(key_ord, text)
+                    .map_err(Error::custom)?;
                 write_container(out, TAG_OBJECT, 1, |out| {
                     out.extend_from_slice(&key.to_le_bytes());
                     out.push(TAG_STRING);
@@ -256,7 +258,7 @@ fn write_tape_object<'a>(
     cursor: &mut usize,
     dictionary: &mut ByteDictionary,
     out: &mut Vec<u8>,
-    key_scratch: &mut Vec<u64>,
+    key_scratch: &mut Vec<(u64, u32)>,
 ) -> serde_json::Result<()> {
     let Some(&Node::Object { len, .. }) = tape.get(*cursor) else {
         return Err(Error::custom("expected an object"));
@@ -275,10 +277,10 @@ fn write_tape_object<'a>(
             key_scratch.truncate(scratch_base);
             return Err(Error::custom("unexpected end of JSON tape"));
         };
-        let key_id = dictionary.intern_str(key_str).map_err(Error::custom)?;
+        let (key_id, key_ord) = dictionary.intern_key(key_str).map_err(Error::custom)?;
         // Pack `(key_id, val_idx)` so sorting is a single integer sort and duplicate keys end up
         // in ascending `val_idx` order (last occurrence wins).
-        key_scratch.push(((key_id as u64) << 32) | (val_idx as u64));
+        key_scratch.push((((key_id as u64) << 32) | (val_idx as u64), key_ord));
         *cursor += match val_node {
             Node::Object { count, .. } | Node::Array { count, .. } => *count + 1,
             Node::Static(_) | Node::String(_) => 1,
@@ -287,12 +289,12 @@ fn write_tape_object<'a>(
 
     let entries = &mut key_scratch[scratch_base..];
     if entries.len() > 1 {
-        entries.sort_unstable();
+        entries.sort_unstable_by_key(|&(packed, _)| packed);
     }
     let mut unique_len = 0;
     for read_idx in 0..entries.len() {
         if read_idx + 1 < entries.len()
-            && (entries[read_idx] >> 32) == (entries[read_idx + 1] >> 32)
+            && (entries[read_idx].0 >> 32) == (entries[read_idx + 1].0 >> 32)
         {
             continue;
         }
@@ -303,10 +305,10 @@ fn write_tape_object<'a>(
 
     let res = write_container(out, TAG_OBJECT, unique_len, |out| {
         for idx in scratch_base..scratch_base + unique_len {
-            let packed = key_scratch[idx];
+            let (packed, key_ord) = key_scratch[idx];
             out.extend_from_slice(&((packed >> 32) as u32).to_le_bytes());
             let mut val_cursor = packed as u32 as usize;
-            write_tape_value(tape, &mut val_cursor, dictionary, out, key_scratch)?;
+            write_tape_value(tape, &mut val_cursor, dictionary, out, key_scratch, key_ord)?;
         }
         Ok(())
     });
@@ -319,7 +321,8 @@ fn write_tape_value<'a>(
     cursor: &mut usize,
     dictionary: &mut ByteDictionary,
     out: &mut Vec<u8>,
-    key_scratch: &mut Vec<u64>,
+    key_scratch: &mut Vec<(u64, u32)>,
+    key_ord: u32,
 ) -> serde_json::Result<()> {
     let Some(&node) = tape.get(*cursor) else {
         return Err(Error::custom("unexpected end of JSON tape"));
@@ -327,7 +330,9 @@ fn write_tape_value<'a>(
     match node {
         Node::String(text) => {
             *cursor += 1;
-            let id = dictionary.intern_value_str(text).map_err(Error::custom)?;
+            let id = dictionary
+                .intern_value_str(key_ord, text)
+                .map_err(Error::custom)?;
             out.push(TAG_STRING);
             out.extend_from_slice(&id.to_le_bytes());
             Ok(())
@@ -357,7 +362,7 @@ fn write_tape_value<'a>(
             *cursor += 1;
             write_container(out, TAG_ARRAY, len, |out| {
                 for _ in 0..len {
-                    write_tape_value(tape, cursor, dictionary, out, key_scratch)?;
+                    write_tape_value(tape, cursor, dictionary, out, key_scratch, key_ord)?;
                 }
                 Ok(())
             })

@@ -24,6 +24,15 @@ const SLAB_MASK: u32 = (SLAB_SIZE - 1) as u32;
 const MAX_SLABS: usize = 1 << (32 - SLAB_BITS);
 const INITIAL_SLAB_CAPACITY: usize = 4 * 1024;
 const LONG_LEN_TAG: u8 = 0x80;
+const MAX_INTERNED_VALUE_LEN: usize = 256;
+const VALUE_CARDINALITY_SAMPLE_SIZE: u32 = 512;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct KeyValueStats {
+    seen: u32,
+    unique: u32,
+    frozen: bool,
+}
 
 /// Opaque 32-bit handle to a contiguous slice stored in [`ByteSlabs`].
 /// Encodes `(slab_idx << SLAB_BITS) | offset_in_slab`; `u32::MAX` denotes the empty slice.
@@ -140,14 +149,20 @@ impl ByteSlabs {
     }
 }
 
-/// Stores bytes for a flush window. Object keys are deduplicated in `lookup`; string values,
-/// decoded binary data, and IP addresses are appended without hash-table deduplication.
+/// Stores bytes for a flush window. Object keys are always deduplicated in `key_lookup`.
+/// Short string values (`<= 256` bytes) share `value_lookup` while their key remains
+/// low-cardinality; keys exceeding 75% uniqueness past `VALUE_CARDINALITY_SAMPLE_SIZE`
+/// freeze and append directly to `ByteSlabs` without hashing or probing.
 #[derive(Clone, Debug, Default)]
 pub struct ByteDictionary {
     bytes: ByteSlabs,
     entries: Vec<SlabSlice>,
-    // Indexes interned object keys for deduplication and O(1) key-ID lookup.
-    lookup: HashTable<u32>,
+    // Indexes interned object keys as `(dict_id, key_ord)` for deduplication and O(1) lookup.
+    key_lookup: HashTable<(u32, u32)>,
+    // Shared hash table for low-cardinality string values across all keys.
+    value_lookup: HashTable<u32>,
+    // Per-key cardinality tracker indexed by `key_ord`.
+    key_value_stats: Vec<KeyValueStats>,
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -185,9 +200,9 @@ impl ByteDictionary {
     pub fn lookup_key_id(&self, key: &str) -> Option<u32> {
         let bytes = key.as_bytes();
         let hash = hash_bytes(bytes);
-        self.lookup
-            .find(hash, |id| self.get_bytes(*id) == bytes)
-            .copied()
+        self.key_lookup
+            .find(hash, |(id, _)| self.get_bytes(*id) == bytes)
+            .map(|&(id, _)| id)
     }
 
     /// Number of entries currently stored in this dictionary.
@@ -200,12 +215,63 @@ impl ByteDictionary {
         self.entries.is_empty()
     }
 
+    #[cfg(test)]
     pub(super) fn intern_str(&mut self, text: &str) -> Result<u32, &'static str> {
-        self.intern_entry(text.as_bytes())
+        self.intern_key(text).map(|(id, _)| id)
     }
 
-    pub(super) fn intern_value_str(&mut self, text: &str) -> Result<u32, &'static str> {
-        self.append_entry(text.as_bytes())
+    pub(super) fn intern_key(&mut self, key: &str) -> Result<(u32, u32), &'static str> {
+        let bytes = key.as_bytes();
+        let hash = hash_bytes(bytes);
+        if let Some(&pair) = self
+            .key_lookup
+            .find(hash, |(id, _)| self.get_bytes(*id) == bytes)
+        {
+            return Ok(pair);
+        }
+        let id = self.append_entry(bytes)?;
+        let key_ord = self.key_value_stats.len() as u32;
+        self.key_value_stats.push(KeyValueStats::default());
+        self.key_lookup
+            .insert_unique(hash, (id, key_ord), |(id, _)| {
+                hash_bytes(self.bytes.get(self.entries[*id as usize]))
+            });
+        Ok((id, key_ord))
+    }
+
+    pub(super) fn intern_value_str(
+        &mut self,
+        key_ord: u32,
+        text: &str,
+    ) -> Result<u32, &'static str> {
+        let bytes = text.as_bytes();
+        if bytes.len() > MAX_INTERNED_VALUE_LEN {
+            return self.append_entry(bytes);
+        }
+        if self.key_value_stats[key_ord as usize].frozen {
+            return self.append_entry(bytes);
+        }
+        let hash = hash_bytes(bytes);
+        if let Some(&id) = self
+            .value_lookup
+            .find(hash, |id| self.get_bytes(*id) == bytes)
+        {
+            let stats = &mut self.key_value_stats[key_ord as usize];
+            stats.seen = stats.seen.saturating_add(1);
+            return Ok(id);
+        }
+        let id = self.append_entry(bytes)?;
+        let stats = &mut self.key_value_stats[key_ord as usize];
+        stats.seen = stats.seen.saturating_add(1);
+        stats.unique = stats.unique.saturating_add(1);
+        if stats.seen >= VALUE_CARDINALITY_SAMPLE_SIZE && stats.unique * 4 > stats.seen * 3 {
+            stats.frozen = true;
+            return Ok(id);
+        }
+        self.value_lookup.insert_unique(hash, id, |id| {
+            hash_bytes(self.bytes.get(self.entries[*id as usize]))
+        });
+        Ok(id)
     }
 
     pub(crate) fn intern(&mut self, bytes: &[u8]) -> Result<u32, &'static str> {
@@ -220,23 +286,14 @@ impl ByteDictionary {
         Ok(id)
     }
 
-    fn intern_entry(&mut self, bytes: &[u8]) -> Result<u32, &'static str> {
-        let hash = hash_bytes(bytes);
-        if let Some(&id) = self.lookup.find(hash, |id| self.get_bytes(*id) == bytes) {
-            return Ok(id);
-        }
-        let id = self.append_entry(bytes)?;
-        self.lookup.insert_unique(hash, id, |id| {
-            hash_bytes(self.bytes.get(self.entries[*id as usize]))
-        });
-        Ok(id)
-    }
-
     /// Drop entries introduced since the start of a rejected parse or mapping.
     pub(super) fn truncate(&mut self, len: usize) {
         for i in len..self.entries.len() {
             let hash = hash_bytes(self.bytes.get(self.entries[i]));
-            if let Ok(entry) = self.lookup.find_entry(hash, |id| *id == i as u32) {
+            if let Ok(entry) = self.key_lookup.find_entry(hash, |(id, _)| *id == i as u32) {
+                entry.remove();
+            }
+            if let Ok(entry) = self.value_lookup.find_entry(hash, |id| *id == i as u32) {
                 entry.remove();
             }
         }
@@ -250,11 +307,13 @@ impl ByteDictionary {
         self.bytes.truncate_after(last);
     }
 
-    /// Retained heap bytes across stored bytes, offset index, and lookup table.
+    /// Retained heap bytes across stored bytes, offset index, and lookup tables.
     pub fn mem_usage(&self) -> usize {
         self.bytes.mem_usage()
             + self.entries.len() * std::mem::size_of::<SlabSlice>()
-            + self.lookup.allocation_size()
+            + self.key_lookup.allocation_size()
+            + self.value_lookup.allocation_size()
+            + self.key_value_stats.capacity() * std::mem::size_of::<KeyValueStats>()
     }
 }
 
@@ -289,4 +348,49 @@ fn test_byte_slabs_rollover_truncate_and_oversized() {
     assert_eq!(slabs.get(slice_a), chunk_a.as_slice());
     assert_eq!(slabs.get(slice_big), oversized.as_slice());
     assert_eq!(slabs.get(slice_tail), b"x");
+}
+
+#[cfg(test)]
+#[test]
+fn test_value_interning_freezes_high_cardinality_keys() {
+    let mut dict = ByteDictionary::default();
+    let (_, low_ord) = dict.intern_key("service").unwrap();
+    let (_, high_ord) = dict.intern_key("trace_id").unwrap();
+
+    // Low-cardinality key deduplicates values across calls.
+    let svc_a = dict.intern_value_str(low_ord, "checkout").unwrap();
+    let svc_b = dict.intern_value_str(low_ord, "checkout").unwrap();
+    assert_eq!(svc_a, svc_b);
+    assert_eq!(dict.get_str(svc_a), "checkout");
+
+    // Values over MAX_INTERNED_VALUE_LEN bypass interning.
+    let long = "x".repeat(MAX_INTERNED_VALUE_LEN + 1);
+    let long_a = dict.intern_value_str(low_ord, &long).unwrap();
+    let long_b = dict.intern_value_str(low_ord, &long).unwrap();
+    assert_ne!(long_a, long_b);
+
+    // High-cardinality key freezes after VALUE_CARDINALITY_SAMPLE_SIZE unique values.
+    let first_trace = dict.intern_value_str(high_ord, "trace-0").unwrap();
+    for i in 1..VALUE_CARDINALITY_SAMPLE_SIZE {
+        dict.intern_value_str(high_ord, &format!("trace-{i}"))
+            .unwrap();
+    }
+    assert!(dict.key_value_stats[high_ord as usize].frozen);
+
+    // Once frozen, even repeating an early value skips value_lookup and appends directly.
+    let lookup_len_before = dict.value_lookup.len();
+    let repeated_after_freeze = dict.intern_value_str(high_ord, "trace-0").unwrap();
+    assert_ne!(repeated_after_freeze, first_trace);
+    assert_eq!(dict.value_lookup.len(), lookup_len_before);
+
+    // Low-cardinality key remains unaffected and continues deduplicating.
+    assert_eq!(dict.intern_value_str(low_ord, "checkout").unwrap(), svc_a);
+
+    // Truncate removes rolled-back values from value_lookup cleanly.
+    let checkpoint = dict.len();
+    let rolled_back = dict.intern_value_str(low_ord, "temporary").unwrap();
+    assert_eq!(dict.get_str(rolled_back), "temporary");
+    dict.truncate(checkpoint);
+    let reinserted = dict.intern_value_str(low_ord, "temporary").unwrap();
+    assert_eq!(reinserted, rolled_back);
 }
