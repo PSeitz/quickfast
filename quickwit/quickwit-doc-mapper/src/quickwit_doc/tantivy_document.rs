@@ -33,10 +33,54 @@ pub(crate) struct FieldBindings {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ComputedLeaf {
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    DateTime(tantivy::DateTime),
+    Bytes(u32),
+    IpAddr(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Binding {
     Original { offset: u32, is_json: bool },
-    Computed(QuickwitLeafValue),
     Dynamic,
+    I64(i64),
+    U64(u64),
+    F64(f64),
+    DateTime(tantivy::DateTime),
+    Bytes(u32),
+    IpAddr(u32),
+}
+
+impl Binding {
+    #[inline]
+    fn from_computed(value: ComputedLeaf) -> Self {
+        match value {
+            ComputedLeaf::I64(v) => Self::I64(v),
+            ComputedLeaf::U64(v) => Self::U64(v),
+            ComputedLeaf::F64(v) => Self::F64(v),
+            ComputedLeaf::DateTime(v) => Self::DateTime(v),
+            ComputedLeaf::Bytes(id) => Self::Bytes(id),
+            ComputedLeaf::IpAddr(id) => Self::IpAddr(id),
+        }
+    }
+
+    #[inline]
+    fn computed_leaf(self) -> QuickwitLeafValue<'static> {
+        match self {
+            Self::I64(v) => QuickwitLeafValue::I64(v),
+            Self::U64(v) => QuickwitLeafValue::U64(v),
+            Self::F64(v) => QuickwitLeafValue::F64(v),
+            Self::DateTime(v) => QuickwitLeafValue::DateTime(v),
+            Self::Bytes(id) => QuickwitLeafValue::Bytes(id),
+            Self::IpAddr(id) => QuickwitLeafValue::IpAddr(id),
+            Self::Original { .. } | Self::Dynamic => {
+                unreachable!("non-computed binding passed to computed_leaf")
+            }
+        }
+    }
 }
 
 /// Pre-order entry describing a `_dynamic` projection over `BatchData::nodes`.
@@ -56,8 +100,8 @@ impl FieldBindings {
     }
 
     #[inline]
-    pub(crate) fn bind_computed(&mut self, field: Field, value: QuickwitLeafValue) {
-        self.values.push((field, Binding::Computed(value)));
+    pub(crate) fn bind_computed(&mut self, field: Field, value: ComputedLeaf) {
+        self.values.push((field, Binding::from_computed(value)));
     }
 
     #[inline]
@@ -150,13 +194,13 @@ impl<'a> Iterator for MappedFields<'a> {
                 offset,
                 is_json,
             },
-            Binding::Computed(leaf) => View::Value {
-                value: QuickwitValue::Leaf(leaf),
-                is_json: false,
-            },
             Binding::Dynamic => View::Dynamic {
                 entries: self.dynamic,
                 nodes: self.nodes,
+            },
+            computed => View::Value {
+                value: QuickwitValue::Leaf(computed.computed_leaf()),
+                is_json: false,
             },
         };
         Some((field, MappedValue::new(view, self.dictionary)))
@@ -223,7 +267,6 @@ impl Document for QuickwitDoc {
             if end - idx > 1 {
                 for &(_, binding) in &values[idx..end] {
                     let leaf = match binding {
-                        Binding::Computed(leaf) => tantivy_leaf(leaf, dictionary),
                         Binding::Original { offset, is_json } => {
                             let (value, _) = decode_value(&doc_nodes[offset as usize..], offset);
                             let QuickwitValue::Leaf(leaf) = value else {
@@ -233,17 +276,12 @@ impl Document for QuickwitDoc {
                             if is_json { json_leaf(leaf) } else { leaf }
                         }
                         Binding::Dynamic => return false,
+                        computed => tantivy_leaf(computed.computed_leaf(), dictionary),
                     };
                     emit(field_path_id, PathItem::Leaf(leaf));
                 }
             } else {
                 match values[idx].1 {
-                    Binding::Computed(leaf) => {
-                        emit(
-                            field_path_id,
-                            PathItem::Leaf(tantivy_leaf(leaf, dictionary)),
-                        );
-                    }
                     Binding::Original { offset, is_json } => {
                         let (value, _) = decode_value(&doc_nodes[offset as usize..], offset);
                         match value {
@@ -281,6 +319,12 @@ impl Document for QuickwitDoc {
                         ) {
                             return false;
                         }
+                    }
+                    computed => {
+                        emit(
+                            field_path_id,
+                            PathItem::Leaf(tantivy_leaf(computed.computed_leaf(), dictionary)),
+                        );
                     }
                 }
             }
@@ -499,7 +543,10 @@ fn count_dynamic_children(mut entries: &[DynamicEntry]) -> usize {
 }
 
 #[inline]
-fn tantivy_leaf(leaf: QuickwitLeafValue, dictionary: &ByteDictionary) -> ReferenceValueLeaf<'_> {
+fn tantivy_leaf<'a>(
+    leaf: QuickwitLeafValue<'a>,
+    dictionary: &'a ByteDictionary,
+) -> ReferenceValueLeaf<'a> {
     match leaf {
         QuickwitLeafValue::Null => ReferenceValueLeaf::Null,
         QuickwitLeafValue::Bool(value) => ReferenceValueLeaf::Bool(value),
@@ -507,6 +554,7 @@ fn tantivy_leaf(leaf: QuickwitLeafValue, dictionary: &ByteDictionary) -> Referen
         QuickwitLeafValue::U64(value) => ReferenceValueLeaf::U64(value),
         QuickwitLeafValue::F64(value) => ReferenceValueLeaf::F64(value),
         QuickwitLeafValue::String(id) => ReferenceValueLeaf::Str(dictionary.get_str(id)),
+        QuickwitLeafValue::InlineString(text) => ReferenceValueLeaf::Str(text),
         QuickwitLeafValue::Bytes(id) => ReferenceValueLeaf::Bytes(dictionary.get_bytes(id)),
         QuickwitLeafValue::DateTime(value) => ReferenceValueLeaf::Date(value),
         QuickwitLeafValue::IpAddr(id) => ReferenceValueLeaf::IpAddr(dictionary.get_ip(id)),

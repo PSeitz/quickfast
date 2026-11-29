@@ -127,8 +127,9 @@ impl AppendRequest {
                 let compressed = if batch.is_empty() {
                     None
                 } else {
-                    Some(CompressedBatch::new(
-                        batch.docs().map(|(_, document)| document),
+                    Some(CompressedBatch::new_with_hint(
+                        batch.doc_slices().map(|(_, document)| document),
+                        batch.num_bytes(),
                     )?)
                 };
                 Ok((compressed, failures))

@@ -35,8 +35,8 @@ pub(crate) fn validate_doc_batch_impl(
 ) -> (DocBatchV2, Vec<ParseFailure>) {
     let mut parse_failures: Vec<ParseFailure> = Vec::new();
     let mut invalid_doc_ids: HashSet<DocUid> = HashSet::default();
-    for (doc_uid, doc_bytes) in doc_batch.docs() {
-        if let Err((reason, message)) = validate_document(doc_mapper, &doc_bytes) {
+    for (doc_uid, doc_bytes) in doc_batch.doc_slices() {
+        if let Err((reason, message)) = validate_document(doc_mapper, doc_bytes) {
             let parse_failure = ParseFailure {
                 doc_uid: Some(doc_uid),
                 reason: reason as i32,
@@ -51,9 +51,9 @@ pub(crate) fn validate_doc_batch_impl(
         return (doc_batch, parse_failures);
     }
     let mut valid_doc_batch_builder = DocBatchV2Builder::default();
-    for (doc_uid, doc_bytes) in doc_batch.docs() {
+    for (doc_uid, doc_bytes) in doc_batch.doc_slices() {
         if !invalid_doc_ids.contains(&doc_uid) {
-            valid_doc_batch_builder.add_doc(doc_uid, &doc_bytes);
+            valid_doc_batch_builder.add_doc(doc_uid, doc_bytes);
         }
     }
     let valid_doc_batch: DocBatchV2 = valid_doc_batch_builder.build().unwrap_or_default();

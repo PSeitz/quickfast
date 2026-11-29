@@ -392,7 +392,7 @@ mod tests {
                     .builder
                     .doc_clusterer_opt
                     .as_ref()
-                    .map(|clusterer| clusterer.group_sizes()),
+                    .map(|clusterer| clusterer.group_sizes(doc_data.dictionary())),
                 Some(expected_groups)
             );
             let memory_before = writer_memory.get();

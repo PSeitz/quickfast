@@ -21,6 +21,7 @@ bytesize = { workspace = true }
 futures = { workspace = true }
 google-cloud-auth = { workspace = true, optional = true }
 google-cloud-pubsub = { workspace = true, optional = true }
+hashbrown = { workspace = true }
 itertools = { workspace = true }
 libz-sys = { workspace = true, optional = true }
 openssl = { workspace = true, optional = true }

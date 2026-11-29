@@ -24,7 +24,7 @@ use quickwit_proto::types::{IndexUid, NodeId};
 use tantivy::schema::Value;
 use tantivy::{DocAddress, TantivyDocument};
 
-use super::{DocClusterer, structure_hash};
+use super::DocClusterer;
 use crate::models::{IndexedSplitBuilder, ProcessedDoc};
 
 fn mapper() -> DocMapper {
@@ -90,7 +90,7 @@ fn builder(
 #[test]
 fn test_clustering_structure_hash_is_order_independent_and_depth_sensitive() {
     let mapper = mapper();
-    let (data, docs) = map_docs(
+    let (_data, docs) = map_docs(
         &mapper,
         &[
             serde_json::json!({"alpha": 1, "beta": {"nested": "x"}}),
@@ -100,18 +100,9 @@ fn test_clustering_structure_hash_is_order_independent_and_depth_sensitive() {
             serde_json::json!({"alpha": 1, "nested": {"beta": "x"}}),
         ],
     );
-    assert_eq!(
-        structure_hash(docs[0].as_object(&data)),
-        structure_hash(docs[1].as_object(&data))
-    );
-    assert_ne!(
-        structure_hash(docs[2].as_object(&data)),
-        structure_hash(docs[3].as_object(&data))
-    );
-    assert_ne!(
-        structure_hash(docs[0].as_object(&data)),
-        structure_hash(docs[4].as_object(&data))
-    );
+    assert_eq!(docs[0].structure_hash(), docs[1].structure_hash());
+    assert_ne!(docs[2].structure_hash(), docs[3].structure_hash());
+    assert_ne!(docs[0].structure_hash(), docs[4].structure_hash());
 }
 
 #[test]
@@ -142,7 +133,7 @@ fn test_clustering_field_and_ignored_lexicographic_order() -> anyhow::Result<()>
             .doc_clusterer_opt
             .as_ref()
             .unwrap()
-            .group_sizes(),
+            .group_sizes(data.dictionary()),
         vec![1, 1, 1, 2, 1, 1]
     );
     let split = split_builder.finalize(data)?;
@@ -233,7 +224,7 @@ fn test_clustering_structure_groups_matching_shapes() -> anyhow::Result<()> {
             .doc_clusterer_opt
             .as_ref()
             .unwrap()
-            .group_sizes(),
+            .group_sizes(data.dictionary()),
         vec![2, 2]
     );
     let split = split_builder.finalize(data)?;
@@ -318,7 +309,7 @@ fn test_clustering_tokenized_groups_by_token_pattern_and_max_tokens() -> anyhow:
             .doc_clusterer_opt
             .as_ref()
             .unwrap()
-            .group_sizes(),
+            .group_sizes(data.dictionary()),
         vec![2, 2, 2, 1]
     );
     let split = split_builder.finalize(data)?;
@@ -360,7 +351,7 @@ fn test_clustering_tokenized_groups_by_token_pattern_and_max_tokens() -> anyhow:
             .doc_clusterer_opt
             .as_ref()
             .unwrap()
-            .group_sizes(),
+            .group_sizes(truncated_data.dictionary()),
         vec![2, 1]
     );
     let split = truncated_builder.finalize(truncated_data)?;
@@ -373,6 +364,54 @@ fn test_clustering_tokenized_groups_by_token_pattern_and_max_tokens() -> anyhow:
         })
         .collect();
     assert_eq!(bodies, ["short", "long", "different"]);
+    Ok(())
+}
+
+#[test]
+fn test_clustering_field_merges_interned_and_inline_strings_in_lexicographic_order()
+-> anyhow::Result<()> {
+    let mapper = mapper();
+    let mut split_builder = builder(&mapper, vec![ClusteringKey::Field("service".into())])?;
+    // Strings > 128 bytes are stored inline; short strings are interned. Verify mixed levels
+    // preserve exact lexicographic ordering and group counts.
+    let long_a = format!("aa-{}", "x".repeat(140));
+    let long_m = format!("mm-{}", "y".repeat(140));
+    let inputs = [
+        serde_json::json!({"body": "short_z", "service": "zz"}),
+        serde_json::json!({"body": "long_m_1", "service": long_m}),
+        serde_json::json!({"body": "short_b", "service": "bb"}),
+        serde_json::json!({"body": "long_a", "service": long_a}),
+        serde_json::json!({"body": "long_m_2", "service": long_m}),
+        serde_json::json!({"body": "missing"}),
+    ];
+    let (data, docs) = map_docs(&mapper, &inputs);
+    for doc in docs {
+        split_builder.add_document(processed_doc(doc), &data)?;
+    }
+    assert_eq!(
+        split_builder
+            .doc_clusterer_opt
+            .as_ref()
+            .unwrap()
+            .group_sizes(data.dictionary()),
+        vec![1, 1, 1, 2, 1]
+    );
+    let split = split_builder.finalize(data)?;
+    let reader = split.index.reader()?;
+    let searcher = reader.searcher();
+    let body = split.index.schema().get_field("body")?;
+    let bodies: Vec<String> = (0..inputs.len() as u32)
+        .map(|doc_id| {
+            let doc: TantivyDocument = searcher.doc(DocAddress::new(0, doc_id)).unwrap();
+            doc.get_first(body).unwrap().as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            "missing", "long_a", "short_b", "long_m_1", "long_m_2", "short_z"
+        ]
+    );
     Ok(())
 }
 

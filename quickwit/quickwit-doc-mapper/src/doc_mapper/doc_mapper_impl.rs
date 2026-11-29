@@ -39,7 +39,7 @@ use crate::doc_mapper::mapping_tree::{
 use crate::doc_mapper::{FieldMappingType, JsonObject, Partition};
 use crate::query_builder::build_query;
 use crate::quickwit_doc::{
-    ByteDictionary, FieldBindings, MappedDoc, QuickwitDocData, QuickwitLeafValue, QuickwitObject,
+    ByteDictionary, ComputedLeaf, FieldBindings, MappedDoc, QuickwitDocData, QuickwitObject,
 };
 use crate::routing_expression::{RoutingExpr, RoutingExprContext};
 use crate::{
@@ -500,7 +500,7 @@ impl DocMapper {
             bindings.bind_dynamic(dynamic);
         }
         if let Some(field) = self.document_size_field {
-            bindings.bind_computed(field, QuickwitLeafValue::U64(document_len));
+            bindings.bind_computed(field, ComputedLeaf::U64(document_len));
         }
         bindings.sort_by_field();
         Ok(bindings)
@@ -517,7 +517,7 @@ impl DocMapper {
             for hash in hashes {
                 mapped
                     .bindings
-                    .bind_computed(FIELD_PRESENCE_FIELD, QuickwitLeafValue::U64(hash));
+                    .bind_computed(FIELD_PRESENCE_FIELD, ComputedLeaf::U64(hash));
             }
             mapped.bindings.sort_by_field();
         }

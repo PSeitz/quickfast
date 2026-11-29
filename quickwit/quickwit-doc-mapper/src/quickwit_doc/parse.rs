@@ -21,8 +21,9 @@ use simd_json::{Buffers, INPUT_PADDING, StaticNode, Tape, fill_tape_padded};
 
 use super::dictionary::SlabSlice;
 use super::{
-    ByteDictionary, MappedDoc, QuickwitDoc, QuickwitDocData, QuickwitObjectRef, TAG_ARRAY, TAG_F64,
-    TAG_FALSE, TAG_I64, TAG_NULL, TAG_OBJECT, TAG_STRING, TAG_TRUE, TAG_U64, decode_root_object,
+    ByteDictionary, INLINE_LONG_LEN_TAG, MappedDoc, QuickwitDoc, QuickwitDocData,
+    QuickwitObjectRef, TAG_ARRAY, TAG_F64, TAG_FALSE, TAG_I64, TAG_INLINE_STRING, TAG_NULL,
+    TAG_OBJECT, TAG_STRING, TAG_TRUE, TAG_U64, decode_root_object,
 };
 use crate::doc_mapper::Partition;
 use crate::{DocMapper, DocParsingError};
@@ -37,12 +38,13 @@ type PendingMappedEntry = (usize, Result<(Partition, MappedDoc), DocParsingError
 /// Parses and maps JSON documents into one flat byte buffer with a shared dictionary.
 pub struct QuickwitDocBatch {
     pub(super) data: QuickwitDocData,
-    pub(super) docs: Vec<(usize, SlabSlice)>,
+    // `(original_len, doc_slice, structure_hash, paths_hash)`.
+    pub(super) docs: Vec<(usize, SlabSlice, u64, u64)>,
     scratch: Vec<u8>,
     node_scratch: Vec<u8>,
     simd_buffers: Buffers,
     tape: Tape<'static>,
-    key_scratch: Vec<(u64, u32)>,
+    key_scratch: Vec<u64>,
 }
 
 impl Default for QuickwitDocBatch {
@@ -89,16 +91,13 @@ impl QuickwitDocBatch {
             &mut self.node_scratch,
             text.len(),
             |dictionary, out| {
-                let (key, key_ord) = dictionary.intern_key("plain_text").map_err(Error::custom)?;
-                let val = dictionary
-                    .intern_value_str(key_ord, text)
-                    .map_err(Error::custom)?;
+                let key = dictionary.intern_key("plain_text").map_err(Error::custom)?;
                 write_container(out, TAG_OBJECT, 1, |out| {
                     out.extend_from_slice(&key.to_le_bytes());
-                    out.push(TAG_STRING);
-                    out.extend_from_slice(&val.to_le_bytes());
-                    Ok(())
-                })
+                    write_string(dictionary, out, text)
+                })?;
+                let hash = mix64(key as u64 + 1);
+                Ok((hash, hash))
             },
         )
     }
@@ -122,17 +121,22 @@ impl QuickwitDocBatch {
                 &mut self.node_scratch,
                 original_len,
                 |dictionary, out| {
+                    let mut structure_hash = 0u64;
+                    let mut paths_hash = 0u64;
                     write_tape_object(
                         &tape.0,
                         &mut cursor,
                         dictionary,
                         out,
                         &mut self.key_scratch,
+                        0,
+                        &mut structure_hash,
+                        &mut paths_hash,
                     )?;
                     if cursor != tape.0.len() {
                         return Err(Error::custom("trailing characters"));
                     }
-                    Ok(())
+                    Ok((structure_hash, paths_hash))
                 },
             )
         });
@@ -153,7 +157,7 @@ impl QuickwitDocBatch {
     /// is called.
     pub fn map_pending(&mut self, mapper: &DocMapper) -> Vec<PendingMappedEntry> {
         let mut results = Vec::with_capacity(self.docs.len());
-        for (len, doc_slice) in self.docs.drain(..) {
+        for (len, doc_slice, structure_hash, paths_hash) in self.docs.drain(..) {
             let object = decode_root_object(self.data.nodes.get(doc_slice));
             let partition = mapper.quickwit_partition(&QuickwitObjectRef {
                 object,
@@ -166,10 +170,12 @@ impl QuickwitDocBatch {
                 .map(|bindings| {
                     let mut doc = MappedDoc {
                         doc_slice,
+                        structure_hash,
                         bindings,
                     };
                     mapper.add_field_presence(&self.data, &mut doc);
                     self.data.stored_paths.register_doc(
+                        paths_hash,
                         self.data.nodes.get(doc_slice),
                         &doc.bindings,
                         &self.data.dictionary,
@@ -214,24 +220,63 @@ impl QuickwitDocBatch {
     }
 }
 
+#[inline]
+fn mix64(mut value: u64) -> u64 {
+    value ^= value >> 30;
+    value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value ^= value >> 27;
+    value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+#[inline]
+fn write_string(
+    dictionary: &mut ByteDictionary,
+    out: &mut Vec<u8>,
+    text: &str,
+) -> serde_json::Result<()> {
+    if let Some(id) = dictionary
+        .try_intern_value_str(text)
+        .map_err(Error::custom)?
+    {
+        out.push(TAG_STRING);
+        out.extend_from_slice(&id.to_le_bytes());
+        return Ok(());
+    }
+    let bytes = text.as_bytes();
+    out.push(TAG_INLINE_STRING);
+    if bytes.len() < INLINE_LONG_LEN_TAG as usize {
+        out.push(bytes.len() as u8);
+    } else {
+        let len = u32::try_from(bytes.len()).map_err(|_| Error::custom("string exceeds 4 GiB"))?;
+        out.push(INLINE_LONG_LEN_TAG);
+        out.extend_from_slice(&len.to_le_bytes());
+    }
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
 fn push_doc(
     data: &mut QuickwitDocData,
-    docs: &mut Vec<(usize, SlabSlice)>,
+    docs: &mut Vec<(usize, SlabSlice, u64, u64)>,
     node_scratch: &mut Vec<u8>,
     original_len: usize,
-    write_object: impl FnOnce(&mut ByteDictionary, &mut Vec<u8>) -> serde_json::Result<()>,
+    write_object: impl FnOnce(&mut ByteDictionary, &mut Vec<u8>) -> serde_json::Result<(u64, u64)>,
 ) -> serde_json::Result<()> {
     let dict_checkpoint = data.dictionary.len();
     node_scratch.clear();
-    if let Err(err) = write_object(&mut data.dictionary, node_scratch) {
-        data.dictionary.truncate(dict_checkpoint);
-        return Err(err);
-    }
+    let (structure_hash, paths_hash) = match write_object(&mut data.dictionary, node_scratch) {
+        Ok(hashes) => hashes,
+        Err(err) => {
+            data.dictionary.truncate(dict_checkpoint);
+            return Err(err);
+        }
+    };
     let doc_slice = data.nodes.append(node_scratch).map_err(|err| {
         data.dictionary.truncate(dict_checkpoint);
         Error::custom(err)
     })?;
-    docs.push((original_len, doc_slice));
+    docs.push((original_len, doc_slice, structure_hash, paths_hash));
     Ok(())
 }
 
@@ -253,12 +298,16 @@ fn write_container(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_tape_object<'a>(
     tape: &[Node<'a>],
     cursor: &mut usize,
     dictionary: &mut ByteDictionary,
     out: &mut Vec<u8>,
-    key_scratch: &mut Vec<(u64, u32)>,
+    key_scratch: &mut Vec<u64>,
+    path_hash: u64,
+    structure_acc: &mut u64,
+    paths_acc: &mut u64,
 ) -> serde_json::Result<()> {
     let Some(&Node::Object { len, .. }) = tape.get(*cursor) else {
         return Err(Error::custom("expected an object"));
@@ -277,10 +326,10 @@ fn write_tape_object<'a>(
             key_scratch.truncate(scratch_base);
             return Err(Error::custom("unexpected end of JSON tape"));
         };
-        let (key_id, key_ord) = dictionary.intern_key(key_str).map_err(Error::custom)?;
+        let key_id = dictionary.intern_key(key_str).map_err(Error::custom)?;
         // Pack `(key_id, val_idx)` so sorting is a single integer sort and duplicate keys end up
         // in ascending `val_idx` order (last occurrence wins).
-        key_scratch.push((((key_id as u64) << 32) | (val_idx as u64), key_ord));
+        key_scratch.push(((key_id as u64) << 32) | (val_idx as u64));
         *cursor += match val_node {
             Node::Object { count, .. } | Node::Array { count, .. } => *count + 1,
             Node::Static(_) | Node::String(_) => 1,
@@ -289,12 +338,12 @@ fn write_tape_object<'a>(
 
     let entries = &mut key_scratch[scratch_base..];
     if entries.len() > 1 {
-        entries.sort_unstable_by_key(|&(packed, _)| packed);
+        entries.sort_unstable();
     }
     let mut unique_len = 0;
     for read_idx in 0..entries.len() {
         if read_idx + 1 < entries.len()
-            && (entries[read_idx].0 >> 32) == (entries[read_idx + 1].0 >> 32)
+            && (entries[read_idx] >> 32) == (entries[read_idx + 1] >> 32)
         {
             continue;
         }
@@ -305,10 +354,36 @@ fn write_tape_object<'a>(
 
     let res = write_container(out, TAG_OBJECT, unique_len, |out| {
         for idx in scratch_base..scratch_base + unique_len {
-            let (packed, key_ord) = key_scratch[idx];
-            out.extend_from_slice(&((packed >> 32) as u32).to_le_bytes());
+            let packed = key_scratch[idx];
+            let key_id = (packed >> 32) as u32;
+            out.extend_from_slice(&key_id.to_le_bytes());
             let mut val_cursor = packed as u32 as usize;
-            write_tape_value(tape, &mut val_cursor, dictionary, out, key_scratch, key_ord)?;
+            // Mix parent path and `key_id` non-commutatively so `a.b` and `b.a` stay distinct.
+            let child_hash = mix64(path_hash.rotate_left(13) ^ (key_id as u64 + 1));
+            match tape.get(val_cursor) {
+                Some(&Node::Object { len: child_len, .. }) => {
+                    if child_len == 0 {
+                        // Empty objects contribute no leaves to `structure_acc`, while
+                        // `paths_acc` distinguishes them so StoredPathTable registers them.
+                        *paths_acc = paths_acc.wrapping_add(child_hash.rotate_left(1));
+                    }
+                    write_tape_object(
+                        tape,
+                        &mut val_cursor,
+                        dictionary,
+                        out,
+                        key_scratch,
+                        child_hash,
+                        structure_acc,
+                        paths_acc,
+                    )?;
+                }
+                _ => {
+                    *structure_acc = structure_acc.wrapping_add(child_hash);
+                    *paths_acc = paths_acc.wrapping_add(child_hash);
+                    write_tape_value(tape, &mut val_cursor, dictionary, out, key_scratch)?;
+                }
+            }
         }
         Ok(())
     });
@@ -321,8 +396,7 @@ fn write_tape_value<'a>(
     cursor: &mut usize,
     dictionary: &mut ByteDictionary,
     out: &mut Vec<u8>,
-    key_scratch: &mut Vec<(u64, u32)>,
-    key_ord: u32,
+    key_scratch: &mut Vec<u64>,
 ) -> serde_json::Result<()> {
     let Some(&node) = tape.get(*cursor) else {
         return Err(Error::custom("unexpected end of JSON tape"));
@@ -330,12 +404,7 @@ fn write_tape_value<'a>(
     match node {
         Node::String(text) => {
             *cursor += 1;
-            let id = dictionary
-                .intern_value_str(key_ord, text)
-                .map_err(Error::custom)?;
-            out.push(TAG_STRING);
-            out.extend_from_slice(&id.to_le_bytes());
-            Ok(())
+            write_string(dictionary, out, text)
         }
         Node::Static(static_node) => {
             *cursor += 1;
@@ -362,11 +431,25 @@ fn write_tape_value<'a>(
             *cursor += 1;
             write_container(out, TAG_ARRAY, len, |out| {
                 for _ in 0..len {
-                    write_tape_value(tape, cursor, dictionary, out, key_scratch, key_ord)?;
+                    write_tape_value(tape, cursor, dictionary, out, key_scratch)?;
                 }
                 Ok(())
             })
         }
-        Node::Object { .. } => write_tape_object(tape, cursor, dictionary, out, key_scratch),
+        Node::Object { .. } => {
+            // Objects inside arrays are treated as opaque leaves for structure/path hashing.
+            let mut ignored_structure = 0u64;
+            let mut ignored_paths = 0u64;
+            write_tape_object(
+                tape,
+                cursor,
+                dictionary,
+                out,
+                key_scratch,
+                0,
+                &mut ignored_structure,
+                &mut ignored_paths,
+            )
+        }
     }
 }

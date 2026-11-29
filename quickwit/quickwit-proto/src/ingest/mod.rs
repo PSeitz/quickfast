@@ -65,6 +65,16 @@ impl DocBatchV2 {
         )
     }
 
+    /// Borrows each document as a `&[u8]` slice without per-document `Bytes` refcount updates.
+    pub fn doc_slices(&self) -> impl Iterator<Item = (DocUid, &[u8])> + Clone + '_ {
+        let mut offset = 0usize;
+        zip(&self.doc_uids, &self.doc_lengths).map(move |(&doc_uid, &doc_len)| {
+            let start = offset;
+            offset += doc_len as usize;
+            (doc_uid, &self.doc_buffer[start..offset])
+        })
+    }
+
     pub fn is_empty(&self) -> bool {
         self.doc_lengths.is_empty()
     }

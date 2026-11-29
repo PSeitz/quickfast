@@ -23,7 +23,9 @@ use super::{
 };
 use crate::QuickwitValue::Leaf;
 use crate::quickwit_doc::QuickwitLeafValue::{Null, U64};
-use crate::quickwit_doc::{ByteDictionary, FieldBindings, QuickwitLeafValue, QuickwitObject};
+use crate::quickwit_doc::{
+    ByteDictionary, ComputedLeaf, FieldBindings, QuickwitLeafValue, QuickwitObject,
+};
 use crate::{Cardinality, DocParsingError, ModeType, QuickwitValue};
 
 // Paths store key IDs because converting a leaf can grow the dictionary during traversal.
@@ -179,46 +181,54 @@ impl LeafType {
         &self,
         value: QuickwitValue<'_>,
         dictionary: &mut ByteDictionary,
-    ) -> Result<Option<QuickwitLeafValue>, String> {
+    ) -> Result<Option<ComputedLeaf>, String> {
         use QuickwitLeafValue as Scalar;
-        let text = |id| dictionary.get_str(id);
         let converted = match (self, value) {
-            (Self::Text(_), Leaf(Scalar::String(_)))
+            (Self::Text(_), Leaf(Scalar::String(_) | Scalar::InlineString(_)))
             | (Self::Bool(_), Leaf(Scalar::Bool(_)))
             | (Self::I64(_), Leaf(Scalar::I64(_)))
             | (Self::U64(_), Leaf(Scalar::U64(_)))
             | (Self::F64(_), Leaf(Scalar::F64(_)))
             | (Self::Json(_), QuickwitValue::Object(_)) => return Ok(None),
-            (Self::I64(options), Leaf(Scalar::String(id))) => {
-                Scalar::I64(i64::from_numeric_string(text(id), options.coerce)?)
+            (Self::I64(options), Leaf(leaf @ (Scalar::String(_) | Scalar::InlineString(_)))) => {
+                let text = leaf.as_str(dictionary).unwrap();
+                ComputedLeaf::I64(i64::from_numeric_string(text, options.coerce)?)
             }
-            (Self::U64(options), Leaf(Scalar::String(id))) => {
-                Scalar::U64(u64::from_numeric_string(text(id), options.coerce)?)
+            (Self::U64(options), Leaf(leaf @ (Scalar::String(_) | Scalar::InlineString(_)))) => {
+                let text = leaf.as_str(dictionary).unwrap();
+                ComputedLeaf::U64(u64::from_numeric_string(text, options.coerce)?)
             }
-            (Self::F64(options), Leaf(Scalar::String(id))) => {
-                Scalar::F64(f64::from_numeric_string(text(id), options.coerce)?)
+            (Self::F64(options), Leaf(leaf @ (Scalar::String(_) | Scalar::InlineString(_)))) => {
+                let text = leaf.as_str(dictionary).unwrap();
+                ComputedLeaf::F64(f64::from_numeric_string(text, options.coerce)?)
             }
-            (Self::DateTime(options), Leaf(Scalar::String(id))) => {
-                Scalar::DateTime(options.parse_str(text(id))?)
+            (
+                Self::DateTime(options),
+                Leaf(leaf @ (Scalar::String(_) | Scalar::InlineString(_))),
+            ) => {
+                let text = leaf.as_str(dictionary).unwrap();
+                ComputedLeaf::DateTime(options.parse_str(text)?)
             }
-            (Self::Bytes(options), Leaf(Scalar::String(id))) => {
-                let bytes = options.input_format.parse_str(text(id))?;
-                Scalar::Bytes(dictionary.intern(&bytes)?)
+            (Self::Bytes(options), Leaf(leaf @ (Scalar::String(_) | Scalar::InlineString(_)))) => {
+                let bytes = options
+                    .input_format
+                    .parse_str(leaf.as_str(dictionary).unwrap())?;
+                ComputedLeaf::Bytes(dictionary.intern(&bytes)?)
             }
-            (Self::IpAddr(_), Leaf(Scalar::String(id))) => {
-                let text = text(id);
+            (Self::IpAddr(_), Leaf(leaf @ (Scalar::String(_) | Scalar::InlineString(_)))) => {
+                let text = leaf.as_str(dictionary).unwrap();
                 let ip = text
                     .parse::<IpAddr>()
                     .map_err(|err| format!("failed to parse IP address `{text}`: {err}"))?;
-                Scalar::IpAddr(dictionary.intern(&ip.into_ipv6_addr().octets())?)
+                ComputedLeaf::IpAddr(dictionary.intern(&ip.into_ipv6_addr().octets())?)
             }
             (Self::TieBreaker, _) => unreachable!("tie breakers are generated, not converted"),
             // Reuse the JSON mapper's number range checks, datetime formats and type errors.
             _ => match self.value_from_json(json_input(value, dictionary)?)? {
-                OwnedValue::I64(number) => Scalar::I64(number),
-                OwnedValue::U64(number) => Scalar::U64(number),
-                OwnedValue::F64(number) => Scalar::F64(number),
-                OwnedValue::Date(timestamp) => Scalar::DateTime(timestamp),
+                OwnedValue::I64(number) => ComputedLeaf::I64(number),
+                OwnedValue::U64(number) => ComputedLeaf::U64(number),
+                OwnedValue::F64(number) => ComputedLeaf::F64(number),
+                OwnedValue::Date(timestamp) => ComputedLeaf::DateTime(timestamp),
                 _ => unreachable!("all other valid leaf values are handled above"),
             },
         };
@@ -273,6 +283,7 @@ fn json_input(value: QuickwitValue<'_>, dictionary: &ByteDictionary) -> Result<J
             .map(JsonValue::Number)
             .ok_or_else(|| format!("expected a JSON number, got `{number}`")),
         Leaf(QuickwitLeafValue::String(id)) => Ok(dictionary.get_str(id).into()),
+        Leaf(QuickwitLeafValue::InlineString(text)) => Ok(text.into()),
         Leaf(Null) => Ok(JsonValue::Null),
         Leaf(QuickwitLeafValue::Bool(boolean)) => Ok(boolean.into()),
         Leaf(

@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -20,6 +21,15 @@ use anyhow::{Context, ensure};
 use bytes::{Buf, Bytes};
 use quickwit_proto::types::IndexUid;
 use ulid::Ulid;
+
+const STAGED_BATCH_ZSTD_LEVEL: i32 = -1;
+
+thread_local! {
+    static STAGED_BATCH_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { RefCell::new(None) };
+    static STAGED_BATCH_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+}
 
 /// Documents staged for upload in a local file belonging to one index.
 #[derive(Clone, Debug)]
@@ -44,8 +54,8 @@ const BATCH_HEADER_LEN: usize = 16;
 const MAX_METADATA_BYTES: usize = 16 * 1024;
 
 /// One request's documents, serialized as repeated u32 LE lengths and opaque bytes,
-/// compressed together at level 1. The outer record payload starts with a u64 LE
-/// document count and u64 LE uncompressed length, followed by one zstd frame.
+/// compressed together with zstd fast mode (level -1). The outer record payload starts with a u64
+/// LE document count and u64 LE uncompressed length, followed by one zstd frame.
 /// The outer record checksum covers this entire payload.
 pub(crate) struct CompressedBatch {
     pub(super) num_docs: u64,
@@ -54,7 +64,14 @@ pub(crate) struct CompressedBatch {
 
 impl CompressedBatch {
     pub(super) fn new(documents: impl IntoIterator<Item: AsRef<[u8]>>) -> anyhow::Result<Self> {
-        let mut serialized = Vec::new();
+        Self::new_with_hint(documents, 0)
+    }
+
+    pub(super) fn new_with_hint(
+        documents: impl IntoIterator<Item: AsRef<[u8]>>,
+        serialized_capacity_hint: usize,
+    ) -> anyhow::Result<Self> {
+        let mut serialized = Vec::with_capacity(serialized_capacity_hint);
         let mut num_docs = 0u64;
         for document in documents {
             let document = document.as_ref();
@@ -70,8 +87,14 @@ impl CompressedBatch {
         let mut data = vec![0u8; max_len];
         data[..8].copy_from_slice(&num_docs.to_le_bytes());
         data[8..16].copy_from_slice(&(serialized.len() as u64).to_le_bytes());
-        let compressed_len = zstd::bulk::Compressor::new(1)?
-            .compress_to_buffer(&serialized, &mut data[BATCH_HEADER_LEN..])?;
+        let compressed_len = STAGED_BATCH_COMPRESSOR.with(|cell| -> io::Result<usize> {
+            let mut slot = cell.borrow_mut();
+            let compressor = match slot.as_mut() {
+                Some(compressor) => compressor,
+                None => slot.insert(zstd::bulk::Compressor::new(STAGED_BATCH_ZSTD_LEVEL)?),
+            };
+            compressor.compress_to_buffer(&serialized, &mut data[BATCH_HEADER_LEN..])
+        })?;
         data.truncate(BATCH_HEADER_LEN + compressed_len);
         Ok(Self { num_docs, data })
     }
@@ -105,7 +128,15 @@ impl DecodedBatch {
             .context("incomplete batch header")?;
         let num_docs = u64::from_le_bytes(header[..8].try_into().unwrap());
         let decoded_len = u64::from_le_bytes(header[8..16].try_into().unwrap()) as usize;
-        let data = zstd::bulk::decompress(compressed, decoded_len)
+        let data = STAGED_BATCH_DECOMPRESSOR
+            .with(|cell| -> io::Result<Vec<u8>> {
+                let mut slot = cell.borrow_mut();
+                let decompressor = match slot.as_mut() {
+                    Some(decompressor) => decompressor,
+                    None => slot.insert(zstd::bulk::Decompressor::new()?),
+                };
+                decompressor.decompress(compressed, decoded_len)
+            })
             .context("failed to decompress batch")?;
         ensure!(
             data.len() == decoded_len,

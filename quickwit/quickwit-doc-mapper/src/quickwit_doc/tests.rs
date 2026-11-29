@@ -102,7 +102,7 @@ fn batch_shares_entries_and_rolls_back_errors() -> anyhow::Result<()> {
     batch.push_serialize(&json!({"value": "tag"}), 300)?;
     batch.push_plain_text("tag")?;
 
-    let lens: Vec<usize> = batch.docs.iter().map(|(len, _)| *len).collect();
+    let lens: Vec<usize> = batch.docs.iter().map(|(len, _, _, _)| *len).collect();
     assert_eq!(lens, [first.len(), second.len(), 300, 3]);
     let doc_obj = |idx: usize| decode_root_object(batch.data.nodes.get(batch.docs[idx].1));
     let dict = &batch.data.dictionary;
@@ -111,12 +111,18 @@ fn batch_shares_entries_and_rolls_back_errors() -> anyhow::Result<()> {
     let value_key_id = doc_obj(1).entries().next().unwrap().0;
     assert_eq!(doc_obj(2).entries().next().unwrap().0, value_key_id);
     assert_eq!(dict.get_str(value_key_id), "value");
-    // String values are appended without hash-table deduplication.
+    // Short string values are interned and deduplicated across docs.
+    let mut tag_id = None;
     for (idx, key) in [(1, "value"), (2, "value"), (3, "plain_text")] {
         let Some(Leaf(QuickwitLeafValue::String(val_id))) = doc_obj(idx).get(key, dict) else {
-            panic!("expected string value for doc {idx}.{key}");
+            panic!("expected interned string value for doc {idx}.{key}");
         };
         assert_eq!(dict.get_str(val_id), "tag");
+        if let Some(prev) = tag_id {
+            assert_eq!(val_id, prev);
+        } else {
+            tag_id = Some(val_id);
+        }
     }
 
     // Rejected mapping rolls back only newly interned binary entries.
@@ -143,7 +149,8 @@ fn batch_shares_entries_and_rolls_back_errors() -> anyhow::Result<()> {
     assert_eq!(last.dictionary().get_bytes(text_id + 1), &[0xff]);
     assert_eq!(last.dictionary().get_bytes(text_id + 2), &[0xcc]);
 
-    // Reusing the batch starts fresh storage; long values bypass dedup while long keys deduplicate.
+    // Reusing the batch starts fresh storage; long values are stored inline while long keys
+    // deduplicate.
     let long_key = "k".repeat(300);
     let long_val = "v".repeat(300);
     let bad_long = format!(r#"{{"bad":"{long_val}",}}"#);
@@ -160,7 +167,7 @@ fn batch_shares_entries_and_rolls_back_errors() -> anyhow::Result<()> {
     assert_eq!(entries[0].0, long_key);
     assert!(matches!(
         entries[0].1,
-        Leaf(QuickwitLeafValue::String(id)) if second_doc.dictionary().get_str(id) == long_val
+        Leaf(QuickwitLeafValue::InlineString(text)) if text == long_val
     ));
     Ok(())
 }
