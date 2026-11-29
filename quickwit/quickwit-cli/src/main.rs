@@ -429,7 +429,6 @@ mod tests {
                 "--config",
                 "/config.yaml",
                 "--overwrite",
-                "--keep-cache",
                 "--input-format",
                 "plain",
                 "--transform-script",
@@ -447,12 +446,10 @@ mod tests {
                     input_format,
                     overwrite,
                     vrl_script: Some(vrl_script),
-                    clear_cache,
                 })) if &index_id == "wikipedia"
                        && config_uri == Uri::from_str("file:///config.yaml").unwrap()
                        && vrl_script == ".message = downcase(string!(.message))"
                        && overwrite
-                       && !clear_cache
                        && input_format == SourceInputFormat::PlainText,
         ));
     }

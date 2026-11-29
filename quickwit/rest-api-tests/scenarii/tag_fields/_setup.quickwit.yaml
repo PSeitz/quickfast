@@ -22,24 +22,21 @@ json:
 ---
 method: POST
 endpoint: simple/ingest
-params:
-  commit: force
+wait_for_published: true
 ndjson:
   - {"seq": 1, "tag": 1}
   - {"seq": 2, "tag": 2}
 ---
 method: POST
 endpoint: simple/ingest
-params:
-  commit: force
+wait_for_published: true
 ndjson:
   - {"seq": 1, "tag": 1}
   - {"seq": 3, "tag": null}
 ---
 method: POST
 endpoint: simple/ingest
-params:
-  commit: force
+wait_for_published: true
 ndjson:
   - {"seq": 4, "tag": 1}
 ---

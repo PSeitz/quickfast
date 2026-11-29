@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use quickwit_cluster::{Cluster, ListenerHandle};
 use quickwit_common::tower::GrpcMetricsLayer;
+use quickwit_common::uri::Uri;
 use quickwit_config::INGEST_V2_SOURCE_ID;
 use quickwit_proto::ingest::ingesthree::ingesthree_service_server::{
     IngesthreeService as GrpcIngesthreeService, IngesthreeServiceServer,
@@ -28,7 +29,7 @@ use quickwit_proto::ingest::{
 use quickwit_proto::metastore::MetastoreServiceClient;
 use tonic::{Request, Response, Status};
 
-use super::metadata_cache::{MetadataCache, ResolveError};
+use super::metadata_cache::{MetadataCache, ResolveError, create_index_from_template};
 use super::{IngestError, WriteQueue};
 use crate::IngestServiceError;
 
@@ -41,6 +42,7 @@ pub struct IngesthreeService {
     queue: WriteQueue,
     grpc_metrics: GrpcMetricsLayer,
     metadata_cache: MetadataCache,
+    default_index_root_uri: Option<Uri>,
     _metadata_listener: Option<Arc<ListenerHandle>>,
 }
 
@@ -51,8 +53,15 @@ impl IngesthreeService {
             queue,
             grpc_metrics: GrpcMetricsLayer::new("ingesthree", "server"),
             metadata_cache: MetadataCache::default(),
+            default_index_root_uri: None,
             _metadata_listener: None,
         }
+    }
+
+    /// Enables auto-creating missing indexes from matching index templates.
+    pub fn with_default_index_root_uri(mut self, default_index_root_uri: Uri) -> Self {
+        self.default_index_root_uri = Some(default_index_root_uri);
+        self
     }
 
     /// Install lifecycle notifications before exposing production intake.
@@ -82,6 +91,22 @@ impl IngesthreeService {
             .await
         {
             Ok(metadata) => metadata,
+            Err(ResolveError::Failure(IngestFailureReason::IndexNotFound)) => {
+                let Some(default_index_root_uri) = self.default_index_root_uri.as_ref() else {
+                    return reject(IngestFailureReason::IndexNotFound);
+                };
+                match create_index_from_template(
+                    &subrequest.index_id,
+                    &self.metastore,
+                    default_index_root_uri,
+                )
+                .await
+                {
+                    Ok(metadata) => metadata,
+                    Err(ResolveError::Failure(reason)) => return reject(reason),
+                    Err(ResolveError::Status(status)) => return Err(status),
+                }
+            }
             Err(ResolveError::Failure(reason)) => return reject(reason),
             Err(ResolveError::Status(status)) => return Err(status),
         };
@@ -499,5 +524,59 @@ mod tests {
             validate_request(&invalid).unwrap_err().error_code(),
             ServiceErrorCode::BadRequest
         ));
+    }
+
+    #[tokio::test]
+    async fn test_ingesthree_auto_creates_index_from_template() {
+        use quickwit_config::IndexTemplate;
+        use quickwit_proto::metastore::{
+            CreateIndexResponse, ListIndexTemplatesResponse, serde_utils,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let queue = WriteQueue::open(directory.path().into(), 100_000, 100_000, None)
+            .await
+            .unwrap();
+        let template = IndexTemplate::for_test("logs-template", &["logs*"], 100);
+        let template_json = serde_utils::to_json_str(&template).unwrap();
+        let created = metadata();
+        let created_json = serde_utils::to_json_str(&created).unwrap();
+
+        let mut mock = MockMetastoreService::new();
+        mock.expect_index_metadata().times(1).returning(|_| {
+            Err(MetastoreError::NotFound(EntityKind::Index {
+                index_id: "logs".into(),
+            }))
+        });
+        mock.expect_list_index_templates()
+            .times(1)
+            .returning(move |_| {
+                Ok(ListIndexTemplatesResponse {
+                    index_templates_json: vec![template_json.clone()],
+                })
+            });
+        let created_uid = created.index_uid.clone();
+        mock.expect_create_index().times(1).returning(move |_| {
+            Ok(CreateIndexResponse {
+                index_uid: Some(created_uid.clone()),
+                index_metadata_json: created_json.clone(),
+            })
+        });
+
+        let service =
+            IngesthreeService::new(MetastoreServiceClient::from_mock(mock), queue.clone())
+                .with_default_index_root_uri(Uri::for_test("ram:///indexes"));
+        let response = service
+            .ingest(Request::new(payload()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.successes.len(), 1);
+        assert_eq!(response.successes[0].num_ingested_docs, 1);
+        assert!(response.failures.is_empty());
+
+        let files = queue.finish().await.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].index_uid, created.index_uid);
     }
 }

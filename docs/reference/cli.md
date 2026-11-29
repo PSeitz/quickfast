@@ -773,7 +773,6 @@ quickwit tool local-ingest
     [--input-format <input-format>]
     [--overwrite]
     [--transform-script <transform-script>]
-    [--keep-cache]
 ```
 
 *Options*
@@ -785,7 +784,6 @@ quickwit tool local-ingest
 | `--input-format` | Format of the input data. | `json` |
 | `--overwrite` | Overwrites pre-existing index. |  |
 | `--transform-script` | VRL program to transform docs before ingesting. |  |
-| `--keep-cache` | Does not clear local cache directory upon completion. |  |
 ### tool extract-split
 
 Downloads and extracts a split to a directory.  

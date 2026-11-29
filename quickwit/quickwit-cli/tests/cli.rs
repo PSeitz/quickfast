@@ -31,7 +31,6 @@ use quickwit_cli::index::{
 use quickwit_cli::tool::{
     GarbageCollectIndexArgs, LocalIngestDocsArgs, garbage_collect_index_cli, local_ingest_docs_cli,
 };
-use quickwit_common::fs::get_cache_directory_path;
 use quickwit_common::rand::append_random_suffix;
 use quickwit_common::uri::Uri;
 use quickwit_config::{CLI_SOURCE_ID, RetentionPolicy, SourceInputFormat};
@@ -65,7 +64,6 @@ async fn local_ingest_docs(uri: Uri, test_env: &TestEnv) -> anyhow::Result<()> {
         input_path_opt: Some(uri),
         input_format: SourceInputFormat::Json,
         overwrite: false,
-        clear_cache: true,
         vrl_script: None,
     };
     local_ingest_docs_cli(args).await
@@ -175,7 +173,6 @@ async fn test_cmd_ingest_on_non_existing_index() {
         input_path_opt: Some(test_env.resource_files.log_docs.clone()),
         input_format: SourceInputFormat::Json,
         overwrite: false,
-        clear_cache: true,
         vrl_script: None,
     };
 
@@ -187,32 +184,6 @@ async fn test_cmd_ingest_on_non_existing_index() {
             index_id: "index-does-not-exist".to_string()
         })
     );
-}
-
-#[tokio::test]
-async fn test_ingest_docs_cli_keep_cache() {
-    quickwit_common::setup_logging_for_tests();
-    let index_id = append_random_suffix("test-index-keep-cache");
-    let test_env = create_test_env(index_id.clone(), TestStorageType::LocalFileSystem)
-        .await
-        .unwrap();
-    test_env.start_server().await.unwrap();
-    create_logs_index(&test_env).await.unwrap();
-
-    let args = LocalIngestDocsArgs {
-        config_uri: test_env.resource_files.config,
-        index_id,
-        input_path_opt: Some(test_env.resource_files.log_docs.clone()),
-        input_format: SourceInputFormat::Json,
-        overwrite: false,
-        clear_cache: false,
-        vrl_script: None,
-    };
-
-    local_ingest_docs_cli(args).await.unwrap();
-    // Ensure cache directory is not empty.
-    let cache_directory_path = get_cache_directory_path(&test_env.data_dir_path);
-    assert!(cache_directory_path.read_dir().unwrap().next().is_some());
 }
 
 #[tokio::test]
@@ -232,7 +203,6 @@ async fn test_ingest_docs_cli() {
         input_path_opt: Some(test_env.resource_files.log_docs.clone()),
         input_format: SourceInputFormat::Json,
         overwrite: false,
-        clear_cache: true,
         vrl_script: None,
     };
 
@@ -251,10 +221,6 @@ async fn test_ingest_docs_cli() {
     assert_eq!(splits_metadata.len(), 1);
     assert_eq!(splits_metadata[0].num_docs, 5);
 
-    // Ensure cache directory is empty.
-    let cache_directory_path = get_cache_directory_path(&test_env.data_dir_path);
-    assert!(cache_directory_path.read_dir().unwrap().next().is_none());
-
     let does_not_exist_uri = uri_from_path(&test_env.data_dir_path)
         .join("file-does-not-exist.json")
         .unwrap();
@@ -266,7 +232,6 @@ async fn test_ingest_docs_cli() {
         input_path_opt: Some(does_not_exist_uri),
         input_format: SourceInputFormat::Json,
         overwrite: false,
-        clear_cache: true,
         vrl_script: None,
     };
 
@@ -278,45 +243,6 @@ async fn test_ingest_docs_cli() {
             errors
         } if errors.len() == 1 && errors[0].0 == CLI_SOURCE_ID
     ));
-}
-
-#[tokio::test]
-async fn test_reingest_same_file_cli() {
-    quickwit_common::setup_logging_for_tests();
-    let index_id = append_random_suffix("test-index-simple");
-    let test_env = create_test_env(index_id.clone(), TestStorageType::LocalFileSystem)
-        .await
-        .unwrap();
-    test_env.start_server().await.unwrap();
-    create_logs_index(&test_env).await.unwrap();
-    let index_uid = test_env.index_metadata().await.unwrap().index_uid;
-
-    for _ in 0..2 {
-        let args = LocalIngestDocsArgs {
-            config_uri: test_env.resource_files.config.clone(),
-            index_id: index_id.clone(),
-            input_path_opt: Some(test_env.resource_files.log_docs.clone()),
-            input_format: SourceInputFormat::Json,
-            overwrite: false,
-            clear_cache: true,
-            vrl_script: None,
-        };
-
-        local_ingest_docs_cli(args).await.unwrap();
-    }
-
-    let splits_metadata: Vec<SplitMetadata> = test_env
-        .metastore()
-        .await
-        .list_splits(ListSplitsRequest::try_from_index_uid(index_uid).unwrap())
-        .await
-        .unwrap()
-        .collect_splits_metadata()
-        .await
-        .unwrap();
-
-    assert_eq!(splits_metadata.len(), 1);
-    assert_eq!(splits_metadata[0].num_docs, 5);
 }
 
 /// Helper function to compare a json payload.

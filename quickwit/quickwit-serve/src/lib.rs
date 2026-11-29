@@ -630,6 +630,7 @@ pub async fn serve_quickwit(
 
     let grpc_listen_addr = node_config.grpc_listen_addr;
     let rest_listen_addr = node_config.rest_config.listen_addr;
+    let default_index_root_uri = node_config.default_index_root_uri.clone();
     let ingester_decommission_timeout = node_config.ingest_api_config.decommission_timeout();
     let compactor_decommission_timeout = node_config.compactor_config.decommission_timeout();
     let quickwit_services: Arc<QuickwitServices> = Arc::new(QuickwitServices {
@@ -647,6 +648,7 @@ pub async fn serve_quickwit(
                     primary_metastore_client.clone(),
                     queue.clone(),
                 )
+                .with_default_index_root_uri(default_index_root_uri)
                 .with_metadata_updates(&cluster)
                 .await,
             ),

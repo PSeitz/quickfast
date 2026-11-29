@@ -5340,12 +5340,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "269bca4c2591a28585d6bf10d9ed0332b7d76900a1b02bec41bdc3a2cdcda107"
 
 [[package]]
-name = "oneshot"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfe21416a02c693fb9f980befcb230ecc70b0b3d1cc4abf88b9675c4c1457f0c"
-
-[[package]]
 name = "onig"
 version = "6.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6870,7 +6864,6 @@ name = "quickwit-config"
 version = "0.9.3"
 dependencies = [
  "anyhow",
- "bytes",
  "bytesize",
  "chrono",
  "cron",
@@ -7002,7 +6995,6 @@ dependencies = [
  "google-cloud-pubsub",
  "itertools 0.15.0",
  "libz-sys",
- "oneshot 0.2.1",
  "openssl",
  "percent-encoding",
  "proptest",
@@ -7048,7 +7040,6 @@ dependencies = [
  "bytesize",
  "crc32fast",
  "futures",
- "http 1.5.0",
  "memchr",
  "mockall",
  "proptest",
@@ -7344,7 +7335,6 @@ dependencies = [
  "tonic 0.14.6",
  "tonic-prost",
  "tonic-prost-build",
- "tower 0.5.3",
  "tracing",
  "tracing-opentelemetry",
  "ulid 3.0.0",
@@ -9726,7 +9716,7 @@ dependencies = [
  "measure_time",
  "memmap2",
  "once_cell",
- "oneshot 0.1.13",
+ "oneshot",
  "rayon",
  "regex",
  "rustc-hash",

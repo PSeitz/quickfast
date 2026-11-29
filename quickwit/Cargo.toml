@@ -129,7 +129,6 @@ mockall = "0.15"
 new_string_template = "1.5"
 nom = "8.0"
 numfmt = "1.2"
-oneshot = { version = "0.2", features = ["async", "std"] }
 openssl = { version = "0.10", default-features = false }
 openssl-probe = "0.2"
 opentelemetry = "0.33"

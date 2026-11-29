@@ -24,8 +24,7 @@ sleep_after: 3
 method: POST
 api_root: http://localhost:7280/api/v1/
 endpoint: multi_splits/ingest
-params:
-  commit: force
+wait_for_published: true
 min_splits: 1
 max_splits: 10
 #seed: 3694

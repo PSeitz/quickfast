@@ -18,8 +18,7 @@ json:
 # Ingest documents
 method: POST
 endpoint: sortorder/ingest
-params:
-  commit: force
+wait_for_published: true
 min_splits: 1
 max_splits: 10
 shuffle_ndjson:

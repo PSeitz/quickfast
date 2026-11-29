@@ -31,11 +31,6 @@ pub async fn empty_dir<P: AsRef<Path>>(path: P) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Helper function to get the indexer split cache path.
-pub fn get_cache_directory_path(data_dir_path: &Path) -> PathBuf {
-    data_dir_path.join("indexer-split-cache").join("splits")
-}
-
 /// Get the total size of the disk containing the given directory, or `None` if
 /// it couldn't be determined.
 pub fn get_disk_size(dir_path: &Path) -> Option<ByteSize> {

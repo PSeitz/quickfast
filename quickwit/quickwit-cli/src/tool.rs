@@ -30,7 +30,7 @@ use quickwit_config::service::QuickwitService;
 use quickwit_config::{
     CLI_SOURCE_ID, SourceConfig, SourceInputFormat, SourceParams, TransformConfig, build_doc_mapper,
 };
-use quickwit_index_management::{IndexService, clear_cache_directory};
+use quickwit_index_management::IndexService;
 use quickwit_indexing::merge_policy::merge_policy_from_settings;
 use quickwit_indexing::models::IndexedSplitBuilder;
 use quickwit_indexing::source::BATCH_NUM_BYTES_LIMIT;
@@ -81,8 +81,6 @@ pub fn build_tool_command() -> Command {
                     arg!(--overwrite "Overwrites pre-existing index.")
                         .required(false),
                     arg!(--"transform-script" <SCRIPT> "VRL program to transform docs before ingesting.")
-                        .required(false),
-                    arg!(--"keep-cache" "Does not clear local cache directory upon completion.")
                         .required(false),
                 ])
             )
@@ -172,7 +170,6 @@ pub struct LocalIngestDocsArgs {
     pub input_format: SourceInputFormat,
     pub overwrite: bool,
     pub vrl_script: Option<String>,
-    pub clear_cache: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -258,7 +255,6 @@ impl ToolCliCommand {
             .map_err(|err| anyhow::anyhow!(err))?;
         let overwrite = matches.get_flag("overwrite");
         let vrl_script = matches.remove_one::<String>("transform-script");
-        let clear_cache = !matches.get_flag("keep-cache");
 
         Ok(Self::LocalIngest(LocalIngestDocsArgs {
             config_uri,
@@ -267,7 +263,6 @@ impl ToolCliCommand {
             input_format,
             overwrite,
             vrl_script,
-            clear_cache,
         }))
     }
 
@@ -565,12 +560,6 @@ pub async fn local_ingest_docs_cli(args: LocalIngestDocsArgs) -> anyhow::Result<
              --index {} --config ./config/quickwit.yaml --query \"my query\"",
             args.index_id
         );
-    }
-
-    if args.clear_cache {
-        println!("Clearing local cache directory...");
-        clear_cache_directory(&config.data_dir_path).await?;
-        println!("{} Local cache directory cleared.", "✔".color(GREEN_COLOR));
     }
 
     match num_invalid_docs {

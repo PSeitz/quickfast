@@ -13,12 +13,10 @@
 // limitations under the License.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use itertools::Itertools;
-use quickwit_common::fs::{empty_dir, get_cache_directory_path};
 use quickwit_common::pretty::PrettySample;
 use quickwit_common::rate_limited_error;
 use quickwit_config::{IndexConfig, SourceConfig, validate_identifier};
@@ -524,17 +522,6 @@ impl IndexService {
     }
 }
 
-/// Clears the cache directory of a given source.
-///
-/// * `data_dir_path` - Path to directory where data (tmp data, splits kept for caching purpose) is
-///   persisted.
-pub async fn clear_cache_directory(data_dir_path: &Path) -> anyhow::Result<()> {
-    let cache_directory_path = get_cache_directory_path(data_dir_path);
-    info!(path = %cache_directory_path.display(), "clearing cache directory");
-    empty_dir(&cache_directory_path).await?;
-    Ok(())
-}
-
 /// Validates the storage URI by effectively resolving it.
 pub async fn validate_storage_uri(
     storage_resolver: &StorageResolver,
@@ -546,6 +533,7 @@ pub async fn validate_storage_uri(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
 
     use quickwit_common::uri::Uri;
     use quickwit_config::{CLI_SOURCE_ID, INGEST_V2_SOURCE_ID, IndexConfig, RetentionPolicy};

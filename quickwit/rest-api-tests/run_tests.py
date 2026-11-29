@@ -106,6 +106,27 @@ def resolve_previous_result(c, previous_result):
         ]
     return c
 
+def describe_index_published_docs(index_id):
+    res = requests.get(f"http://localhost:7280/api/v1/indexes/{index_id}/describe")
+    if res.status_code == 404:
+        return 0
+    res.raise_for_status()
+    return res.json()["num_published_docs"]
+
+def wait_for_published_docs(index_id, expected_docs, timeout_secs=30):
+    deadline = time.monotonic() + timeout_secs
+    last_docs = 0
+    while True:
+        last_docs = describe_index_published_docs(index_id)
+        if last_docs >= expected_docs:
+            return
+        if time.monotonic() >= deadline:
+            raise Exception(
+                f"Timed out waiting for index '{index_id}' to publish {expected_docs} docs "
+                f"(currently {last_docs})"
+            )
+        time.sleep(0.1)
+
 def run_request_step(method, step, previous_result):
     assert method in {"GET", "POST", "PUT", "DELETE"}
     if "headers" not in step:
@@ -129,16 +150,31 @@ def run_request_step(method, step, previous_result):
         docs_per_split = distribute_items(shuffle_ndjson, step.get("min_splits", 1), step.get("max_splits", 5), step.get("seed", None))
 
         for i, bucket in enumerate(docs_per_split):
+            if not bucket:
+                continue
             new_step = copy.deepcopy(step)
             del new_step["shuffle_ndjson"]
             new_step["ndjson"] = bucket
             run_request_step(method, new_step, previous_result)
-        return;
+        return
     ndjson = step.get("ndjson", None)
     if ndjson is not None:
         # Add a newline at the end to please elasticsearch -> "The bulk request must be terminated by a newline [\\n]".
         kvargs["data"] = "\n".join([json.dumps(doc) for doc in ndjson]) + "\n"
         kvargs.setdefault("headers")["Content-Type"] = "application/json"
+    wait_for_published = step.get("wait_for_published", False)
+    before_docs = {}
+    clean_endpoint = endpoint.strip("/")
+    if wait_for_published:
+        if clean_endpoint.endswith("/ingest"):
+            index_id = clean_endpoint.split("/")[-2]
+            before_docs[index_id] = describe_index_published_docs(index_id)
+        elif clean_endpoint == "_bulk":
+            indexes_resp = requests.get("http://localhost:7280/api/v1/indexes")
+            if indexes_resp.status_code == 200:
+                for idx in indexes_resp.json():
+                    index_id = idx["index_config"]["index_id"]
+                    before_docs[index_id] = describe_index_published_docs(index_id)
     expected_status_code = step.get("status_code", 200)
     debug = step.get("debug", False)
     num_retries = step.get("num_retries", 0)
@@ -155,6 +191,21 @@ def run_request_step(method, step, previous_result):
         except Exception as e:
             print(json.dumps(json_resp, indent=2))
             raise e
+    if wait_for_published:
+        if clean_endpoint.endswith("/ingest"):
+            index_id = clean_endpoint.split("/")[-2]
+            added_docs = json_resp.get("num_ingested_docs") or 0
+            if added_docs > 0:
+                wait_for_published_docs(index_id, before_docs.get(index_id, 0) + added_docs)
+        elif clean_endpoint == "_bulk":
+            added_by_index = {}
+            for item in json_resp.get("items", []):
+                entry = item.get("index") or {}
+                if entry.get("status") == 201:
+                    index_id = entry["_index"]
+                    added_by_index[index_id] = added_by_index.get(index_id, 0) + 1
+            for index_id, added_docs in added_by_index.items():
+                wait_for_published_docs(index_id, before_docs.get(index_id, 0) + added_docs)
     return json_resp
 
 def distribute_items(items, min_buckets, max_buckets, seed=None):
@@ -364,7 +415,17 @@ class QuickwitRunner:
         shutil.copy("../../config/quickwit.yaml", config)
         shutil.copy(quickwit_bin_path, self.quickwit_dir.name)
         bin_name = osp.basename(quickwit_bin_path)
-        self.proc = subprocess.Popen([f"./{bin_name}", "run"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=self.quickwit_dir.name)
+        env = os.environ.copy()
+        env.setdefault("QW_INGESTHREE_TARGET_UPLOAD_SIZE", "1")
+        env.setdefault("QW_INGESTHREE_INDEXER_BATCH_SIZE", "1")
+        env.setdefault("QW_INGESTHREE_INDEXER_MAX_WAIT_SECS", "0")
+        self.proc = subprocess.Popen(
+            [f"./{bin_name}", "run"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=self.quickwit_dir.name,
+            env=env,
+        )
         for i in range(100):
             try:
                 print("Checking on quickwit")

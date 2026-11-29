@@ -555,7 +555,6 @@ impl ClusterSandbox {
         tmp_data_file.flush()?;
 
         local_ingest_docs_cli(LocalIngestDocsArgs {
-            clear_cache: false,
             config_uri: QuickwitUri::from_str(tmp_config_file.path().to_str().unwrap())?,
             index_id: index_id.to_string(),
             input_format: quickwit_config::SourceInputFormat::Json,

@@ -81,6 +81,38 @@ impl IndexTemplate {
         Ok(index_config)
     }
 
+    /// Returns `true` if `index_id` matches at least one positive pattern and no negative
+    /// (`-`-prefixed) pattern in `index_id_patterns`.
+    pub fn matches_index_id(&self, index_id: &str) -> bool {
+        let mut matched_positive = false;
+        for pattern in &self.index_id_patterns {
+            if let Some(negative_pattern) = pattern.strip_prefix('-') {
+                if wildcard_match(negative_pattern, index_id) {
+                    return false;
+                }
+            } else if wildcard_match(pattern, index_id) {
+                matched_positive = true;
+            }
+        }
+        matched_positive
+    }
+
+    /// Returns the highest-priority template matching `index_id`, breaking ties by template ID.
+    pub fn find_match<'a>(
+        templates: &'a [IndexTemplate],
+        index_id: &str,
+    ) -> Option<&'a IndexTemplate> {
+        templates
+            .iter()
+            .filter(|template| template.matches_index_id(index_id))
+            .min_by(|left, right| {
+                left.priority
+                    .cmp(&right.priority)
+                    .reverse()
+                    .then_with(|| left.template_id.cmp(&right.template_id))
+            })
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_identifier("template", &self.template_id)?;
 
@@ -136,6 +168,29 @@ impl IndexTemplate {
             retention_policy_opt: None,
         }
     }
+}
+
+/// Matches `text` against a pattern where `*` matches any sequence of characters.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().expect("split always yields at least one part");
+    let Some(last) = parts.next_back() else {
+        return pattern == text;
+    };
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    let Some(stripped) = rest.strip_suffix(last) else {
+        return false;
+    };
+    rest = stripped;
+    for part in parts {
+        let Some(pos) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[pos + part.len()..];
+    }
+    true
 }
 
 #[cfg(any(test, feature = "testsuite"))]
@@ -301,5 +356,52 @@ mod tests {
                 .to_string()
                 .contains("failed to parse retention period")
         );
+    }
+
+    #[test]
+    fn test_index_template_matches_index_id() {
+        let template = IndexTemplate::for_test(
+            "test-template",
+            &["test-index-foo*", "-test-index-foobar"],
+            100,
+        );
+        assert!(template.matches_index_id("test-index-foo"));
+        assert!(template.matches_index_id("test-index-foo-1"));
+        assert!(!template.matches_index_id("test-index-foobar"));
+        assert!(!template.matches_index_id("other-index"));
+
+        let multi_wildcard = IndexTemplate::for_test("multi", &["*-index-*-1"], 0);
+        assert!(multi_wildcard.matches_index_id("foo-index-bar-1"));
+        assert!(multi_wildcard.matches_index_id("-index--1"));
+        assert!(!multi_wildcard.matches_index_id("foo-index-1"));
+    }
+
+    #[test]
+    fn test_index_template_find_match() {
+        let template_bar = IndexTemplate::for_test("test-template-bar", &["test-index-bar*"], 0);
+        let template_foo = IndexTemplate::for_test("test-template-foo", &["test-index-foo*"], 100);
+        let template_foobar =
+            IndexTemplate::for_test("test-template-foobar", &["test-index-foobar*"], 200);
+        let templates = [template_bar, template_foo, template_foobar];
+
+        assert_eq!(
+            IndexTemplate::find_match(&templates, "test-index-bar-1")
+                .unwrap()
+                .template_id,
+            "test-template-bar"
+        );
+        assert_eq!(
+            IndexTemplate::find_match(&templates, "test-index-foo")
+                .unwrap()
+                .template_id,
+            "test-template-foo"
+        );
+        assert_eq!(
+            IndexTemplate::find_match(&templates, "test-index-foobar")
+                .unwrap()
+                .template_id,
+            "test-template-foobar"
+        );
+        assert!(IndexTemplate::find_match(&templates, "unmatched").is_none());
     }
 }

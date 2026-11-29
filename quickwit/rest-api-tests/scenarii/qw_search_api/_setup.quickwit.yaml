@@ -27,8 +27,7 @@ json:
 # Ingest documents
 method: POST
 endpoint: simple/ingest
-params:
-  commit: force
+wait_for_published: true
 ndjson:
   - {"ts": 1684993001, "not_fast": 1684993001, "auto_date": "2023-05-25T10:00:00Z"}
   - {"ts": 1684993002, "not_fast": 1684993002, "auto_date": "2023-05-25T11:00:00Z"}
@@ -36,8 +35,7 @@ ndjson:
 # Ingest documents split #2
 method: POST
 endpoint: simple/ingest
-params:
-  commit: force
+wait_for_published: true
 ndjson:
   - {"ts": 1684993003, "not_fast": 1684993003}
   - {"ts": 1684993004, "not_fast": 1684993004}
@@ -85,8 +83,7 @@ json:
 ---
 method: POST
 endpoint: nested/ingest
-params:
-  commit: force
+wait_for_published: true
 ndjson:
   - {"json_text": {"field_a": "hello", "field_b": "world"}}
   - {"json_text": {"field_a": "hi"}}
@@ -120,8 +117,7 @@ json:
 ---
 method: POST
 endpoint: millisec/ingest
-params:
-  commit: force
+wait_for_published: true
 ndjson:
   - {"ts": "2022-12-16T10:00:56.297Z"}
   - {"ts": "2022-12-16T10:00:57.000Z"}

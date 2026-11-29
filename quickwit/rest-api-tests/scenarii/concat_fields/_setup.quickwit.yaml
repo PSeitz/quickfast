@@ -56,8 +56,7 @@ sleep_after: 3
 method: POST
 endpoint: concat/ingest
 num_retries: 10
-params:
-  commit: force
+wait_for_published: true
 ndjson:
   - {"text1": "AB-CD", "text2": "EF-GH"}
   - {"text1": "true"}

@@ -19,13 +19,20 @@ use std::time::{Duration, Instant};
 use futures::future::{BoxFuture, FutureExt, Shared};
 use quickwit_cluster::{Cluster, ListenerHandle};
 use quickwit_common::thread_pool::run_cpu_intensive;
-use quickwit_config::{INGEST_V2_SOURCE_ID, SourceInputFormat, SourceParams, build_doc_mapper};
+use quickwit_common::uri::Uri;
+use quickwit_config::{
+    INGEST_V2_SOURCE_ID, IndexTemplate, SourceConfig, SourceInputFormat, SourceParams,
+    build_doc_mapper,
+};
 use quickwit_doc_mapper::DocMapper;
-use quickwit_metastore::IndexMetadataResponseExt;
+use quickwit_metastore::{
+    CreateIndexRequestExt, CreateIndexResponseExt, IndexMetadata, IndexMetadataResponseExt,
+};
 use quickwit_proto::ServiceError;
 use quickwit_proto::ingest::IngestFailureReason;
 use quickwit_proto::metastore::{
-    EntityKind, IndexMetadataRequest, MetastoreError, MetastoreService, MetastoreServiceClient,
+    CreateIndexRequest, EntityKind, IndexMetadataRequest, ListIndexTemplatesRequest,
+    MetastoreError, MetastoreService, MetastoreServiceClient, serde_utils,
 };
 use quickwit_proto::types::IndexUid;
 use tonic::Status;
@@ -198,15 +205,65 @@ async fn load_index(
         Err(MetastoreError::NotFound(EntityKind::Index { .. })) => {
             return Err(ResolveError::Failure(IngestFailureReason::IndexNotFound));
         }
-        Err(error) => {
-            return Err(
-                Status::new(error.error_code().grpc_status_code(), error.to_string()).into(),
-            );
-        }
+        Err(error) => return Err(metastore_error_to_status(error).into()),
     };
     let metadata = response
         .deserialize_index_metadata()
         .map_err(|error| Status::internal(error.to_string()))?;
+    intake_index_from_metadata(metadata).await
+}
+
+/// Attempts to create an index from the highest-priority matching index template.
+/// Runs outside the cached lookup so the `CreateIndexRequest` gossip notification cannot
+/// invalidate the lookup that triggered creation.
+pub(super) async fn create_index_from_template(
+    index_id: &str,
+    metastore: &MetastoreServiceClient,
+    default_index_root_uri: &Uri,
+) -> Result<Arc<IntakeIndex>, ResolveError> {
+    let list_response = metastore
+        .list_index_templates(ListIndexTemplatesRequest {})
+        .await
+        .map_err(metastore_error_to_status)?;
+    let templates: Vec<IndexTemplate> = list_response
+        .index_templates_json
+        .into_iter()
+        .map(|json| serde_utils::from_json_str(&json))
+        .collect::<Result<_, _>>()
+        .map_err(metastore_error_to_status)?;
+    let Some(template) = IndexTemplate::find_match(&templates, index_id) else {
+        return Err(ResolveError::Failure(IngestFailureReason::IndexNotFound));
+    };
+    let index_config = template
+        .apply_template(index_id.to_string(), default_index_root_uri)
+        .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    let source_configs = [SourceConfig::ingest(), SourceConfig::cli()];
+    let create_request =
+        CreateIndexRequest::try_from_index_and_source_configs(&index_config, &source_configs)
+            .map_err(metastore_error_to_status)?;
+    let metadata = match metastore.create_index(create_request).await {
+        Ok(response) => response
+            .deserialize_index_metadata()
+            .map_err(|error| Status::internal(error.to_string()))?,
+        Err(MetastoreError::AlreadyExists(EntityKind::Index { .. })) => {
+            let response = metastore
+                .index_metadata(IndexMetadataRequest::for_index_id(index_id.to_string()))
+                .await
+                .map_err(metastore_error_to_status)?;
+            response
+                .deserialize_index_metadata()
+                .map_err(|error| Status::internal(error.to_string()))?
+        }
+        Err(error) => return Err(metastore_error_to_status(error).into()),
+    };
+    intake_index_from_metadata(metadata).await.map(Arc::new)
+}
+
+fn metastore_error_to_status(error: MetastoreError) -> Status {
+    Status::new(error.error_code().grpc_status_code(), error.to_string())
+}
+
+async fn intake_index_from_metadata(metadata: IndexMetadata) -> Result<IntakeIndex, ResolveError> {
     let Some(source) = metadata
         .sources
         .get(INGEST_V2_SOURCE_ID)

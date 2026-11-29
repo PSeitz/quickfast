@@ -29,8 +29,7 @@ json:
 ---
 method: POST
 endpoint: defaultsearchfields/ingest
-params:
-  commit: force
+wait_for_published: true
 ndjson:
   - {"id": 1, "some_dynamic_field": "hello"}
   - {"id": 2, "inner_json": {"somefieldinjson": "allo"}}
