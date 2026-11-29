@@ -507,6 +507,7 @@ fn quickwit_doc_dict_encoded_docstore_parity() -> anyhow::Result<()> {
             {"name": "ServiceName", "type": "text", "tokenizer": "raw"},
             {"name": "Body", "type": "text"},
             {"name": "Tags", "type": "array<text>", "tokenizer": "raw"},
+            {"name": "ScopeAttributes", "type": "json"},
             {"name": "nested", "type": "object", "field_mappings": [
                 {"name": "mapped", "type": "u64"}
             ]}
@@ -520,6 +521,7 @@ fn quickwit_doc_dict_encoded_docstore_parity() -> anyhow::Result<()> {
                 0 => json!({
                     "TraceId": format!("trace-{i:032}"),
                     "SpanId": format!("span-{i:016}"),
+                    "ScopeAttributes": {},
                     "ResourceAttributes": {
                         "k8s.pod.name": format!("pod-{}", i % 5),
                         "k8s.namespace": "prod",
@@ -582,9 +584,9 @@ fn quickwit_doc_dict_encoded_docstore_parity() -> anyhow::Result<()> {
             fast_path_hits += 1;
         }
     }
-    assert!(
-        fast_path_hits >= 60,
-        "expected fast path hits for standard docs, got {fast_path_hits}"
+    assert_eq!(
+        fast_path_hits, 90,
+        "only nested_objs docs (30/120) should fall back; empty objects must use fast path"
     );
 
     let settings = tantivy::IndexSettings {

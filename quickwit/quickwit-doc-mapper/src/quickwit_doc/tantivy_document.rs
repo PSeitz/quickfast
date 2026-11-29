@@ -264,7 +264,10 @@ impl Document for QuickwitDoc {
                                     return false;
                                 }
                             }
-                            QuickwitValue::Object(_) | QuickwitValue::Array(_) => return false,
+                            QuickwitValue::Object(_) => {
+                                emit(field_path_id, PathItem::EmptyObject);
+                            }
+                            QuickwitValue::Array(_) => return false,
                         }
                     }
                     Binding::Dynamic => {
@@ -322,7 +325,10 @@ fn emit_nested_value<'a>(
         QuickwitValue::Object(object) if object.len() > 0 => {
             emit_object_paths(path_id, object, is_json, dictionary, stored_paths, emit)
         }
-        QuickwitValue::Object(_) => false,
+        QuickwitValue::Object(_) => {
+            emit(path_id, PathItem::EmptyObject);
+            true
+        }
     }
 }
 
