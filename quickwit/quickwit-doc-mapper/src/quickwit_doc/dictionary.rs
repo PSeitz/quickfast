@@ -18,19 +18,42 @@ use std::net::Ipv6Addr;
 use hashbrown::HashTable;
 use rustc_hash::FxBuildHasher;
 
-const SLAB_SIZE: usize = 32 * 1024 * 1024;
+const SLAB_BITS: u32 = 25;
+const SLAB_SIZE: usize = 1 << SLAB_BITS;
+const SLAB_MASK: u32 = (SLAB_SIZE - 1) as u32;
+const MAX_SLABS: usize = 1 << (32 - SLAB_BITS);
 const INITIAL_SLAB_CAPACITY: usize = 4 * 1024;
+const LONG_LEN_TAG: u8 = 0x80;
 
 /// String values longer than this are appended without hash-table deduplication.
 /// Object keys are always interned so duplicate-key resolution remains exact.
 const MAX_INTERNED_VALUE_LEN: usize = 256;
 
-/// Opaque handle to a contiguous slice stored in [`ByteSlabs`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SlabSlice {
-    slab: u32,
-    start: u32,
-    len: u32,
+/// Opaque 32-bit handle to a contiguous slice stored in [`ByteSlabs`].
+/// Encodes `(slab_idx << SLAB_BITS) | offset_in_slab`; `u32::MAX` denotes the empty slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SlabSlice(u32);
+
+impl SlabSlice {
+    const EMPTY: Self = Self(u32::MAX);
+}
+
+impl Default for SlabSlice {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+#[inline]
+fn decode_entry_bounds(slab: &[u8], offset: usize) -> (usize, usize) {
+    let first = slab[offset];
+    if first < LONG_LEN_TAG {
+        let start = offset + 1;
+        return (start, start + first as usize);
+    }
+    let len = u32::from_le_bytes(slab[offset + 1..offset + 5].try_into().unwrap()) as usize;
+    let start = offset + 5;
+    (start, start + len)
 }
 
 /// Append-only store of contiguous byte slices across 32 MiB slabs.
@@ -44,44 +67,56 @@ impl ByteSlabs {
     pub(crate) fn append(&mut self, bytes: &[u8]) -> Result<SlabSlice, &'static str> {
         let len = u32::try_from(bytes.len()).map_err(|_| "slice exceeds 4 GiB")?;
         if len == 0 {
-            return Ok(SlabSlice::default());
+            return Ok(SlabSlice::EMPTY);
         }
+        let header_len = if bytes.len() < LONG_LEN_TAG as usize {
+            1
+        } else {
+            5
+        };
+        let encoded_len = header_len + bytes.len();
         let needs_new = match self.slabs.last() {
-            Some(last) => last.len() + bytes.len() > SLAB_SIZE,
+            Some(last) => last.len().saturating_add(encoded_len) > SLAB_SIZE,
             None => true,
         };
         if needs_new {
+            if self.slabs.len() >= MAX_SLABS {
+                return Err("byte slabs exceed 4 GiB");
+            }
             let cap = if self.slabs.is_empty() {
-                bytes.len().max(INITIAL_SLAB_CAPACITY)
+                encoded_len.max(INITIAL_SLAB_CAPACITY)
             } else {
-                SLAB_SIZE.max(bytes.len())
+                SLAB_SIZE.max(encoded_len)
             };
             self.slabs.push(Vec::with_capacity(cap));
         }
         let slab_idx = self.slabs.len() - 1;
         let slab = &mut self.slabs[slab_idx];
-        let required = slab.len() + bytes.len();
+        let required = slab.len() + encoded_len;
         if required > slab.capacity() {
             let target = (slab.capacity() * 2).min(SLAB_SIZE).max(required);
             slab.reserve_exact(target - slab.len());
         }
-        let start = slab.len() as u32;
+        let offset = slab.len() as u32;
+        if header_len == 1 {
+            slab.push(len as u8);
+        } else {
+            slab.push(LONG_LEN_TAG);
+            slab.extend_from_slice(&len.to_le_bytes());
+        }
         slab.extend_from_slice(bytes);
-        self.total_len += bytes.len();
-        Ok(SlabSlice {
-            slab: slab_idx as u32,
-            start,
-            len,
-        })
+        self.total_len += encoded_len;
+        Ok(SlabSlice(((slab_idx as u32) << SLAB_BITS) | offset))
     }
 
     #[inline]
     pub(crate) fn get(&self, slice: SlabSlice) -> &[u8] {
-        if slice.len == 0 {
+        if slice == SlabSlice::EMPTY {
             return &[];
         }
-        let start = slice.start as usize;
-        &self.slabs[slice.slab as usize][start..start + slice.len as usize]
+        let slab = &self.slabs[(slice.0 >> SLAB_BITS) as usize];
+        let (start, end) = decode_entry_bounds(slab, (slice.0 & SLAB_MASK) as usize);
+        &slab[start..end]
     }
 
     #[inline]
@@ -97,8 +132,11 @@ impl ByteSlabs {
     fn truncate_after(&mut self, last: Option<SlabSlice>) {
         match last {
             Some(slice) => {
-                self.slabs.truncate(slice.slab as usize + 1);
-                self.slabs[slice.slab as usize].truncate((slice.start + slice.len) as usize);
+                let slab_idx = (slice.0 >> SLAB_BITS) as usize;
+                let (_, end) =
+                    decode_entry_bounds(&self.slabs[slab_idx], (slice.0 & SLAB_MASK) as usize);
+                self.slabs.truncate(slab_idx + 1);
+                self.slabs[slab_idx].truncate(end);
             }
             None => self.slabs.clear(),
         }
@@ -211,7 +249,12 @@ impl ByteDictionary {
             }
         }
         self.entries.truncate(len);
-        let last = self.entries.iter().rev().find(|s| s.len > 0).copied();
+        let last = self
+            .entries
+            .iter()
+            .rev()
+            .find(|&&s| s != SlabSlice::EMPTY)
+            .copied();
         self.bytes.truncate_after(last);
     }
 
@@ -226,26 +269,31 @@ impl ByteDictionary {
 #[cfg(test)]
 #[test]
 fn test_byte_slabs_rollover_truncate_and_oversized() {
+    assert_eq!(std::mem::size_of::<SlabSlice>(), 4);
     let mut slabs = ByteSlabs::default();
     assert_eq!(slabs.get(SlabSlice::default()), b"");
     assert_eq!(slabs.append(b"").unwrap(), SlabSlice::default());
     assert!(slabs.is_empty());
 
+    let short = slabs.append(b"short").unwrap();
     let chunk_a = vec![0xAA; 20 * 1024 * 1024];
     let chunk_b = vec![0xBB; 20 * 1024 * 1024];
     let oversized = vec![0xCC; SLAB_SIZE + 1];
     let slice_a = slabs.append(&chunk_a).unwrap();
+    let len_after_a = slabs.total_len;
     let slice_b = slabs.append(&chunk_b).unwrap();
     assert_eq!(slabs.slabs.len(), 2);
     assert_eq!(slabs.slabs[1].capacity(), SLAB_SIZE);
+    assert_eq!(slabs.get(short), b"short");
     assert_eq!(slabs.get(slice_a), chunk_a.as_slice());
     assert_eq!(slabs.get(slice_b), chunk_b.as_slice());
 
     slabs.truncate_after(Some(slice_a));
-    assert_eq!((slabs.slabs.len(), slabs.total_len), (1, chunk_a.len()));
+    assert_eq!((slabs.slabs.len(), slabs.total_len), (1, len_after_a));
     let slice_big = slabs.append(&oversized).unwrap();
     let slice_tail = slabs.append(b"x").unwrap();
     assert_eq!(slabs.slabs.len(), 3);
+    assert_eq!(slabs.get(short), b"short");
     assert_eq!(slabs.get(slice_a), chunk_a.as_slice());
     assert_eq!(slabs.get(slice_big), oversized.as_slice());
     assert_eq!(slabs.get(slice_tail), b"x");
