@@ -84,13 +84,6 @@ impl ByteSlabs {
         &self.slabs[slice.slab as usize][start..start + slice.len as usize]
     }
 
-    pub(crate) fn freeze(&mut self) {
-        if let Some(last) = self.slabs.last_mut() {
-            last.shrink_to_fit();
-        }
-        self.slabs.shrink_to_fit();
-    }
-
     #[inline]
     pub(crate) fn mem_usage(&self) -> usize {
         self.total_len + self.slabs.capacity() * std::mem::size_of::<Vec<u8>>()
@@ -119,8 +112,6 @@ impl ByteSlabs {
 pub struct ByteDictionary {
     bytes: ByteSlabs,
     entries: Vec<SlabSlice>,
-    // JSON parsing inserts only &str entries. Binary conversions follow during mapping.
-    text_prefix_len: usize,
     // Indexes interned entries for deduplication and O(1) key-ID lookup.
     lookup: HashTable<u32>,
 }
@@ -136,14 +127,14 @@ impl ByteDictionary {
         self.bytes.get(self.entries[id as usize])
     }
 
-    /// Borrows an entry as text. Panics for an unknown ID or invalid UTF-8.
+    /// Borrows an entry as UTF-8 text. Callers must only pass IDs created from valid `&str`
+    /// inputs (`intern_str` / `intern_value_str`).
+    #[inline]
     pub fn get_str(&self, id: u32) -> &str {
         let bytes = self.get_bytes(id);
-        if (id as usize) < self.text_prefix_len {
-            // SAFETY: every entry in this prefix was appended from a `&str`.
-            return unsafe { std::str::from_utf8_unchecked(bytes) };
-        }
-        std::str::from_utf8(bytes).expect("dictionary entry is not UTF-8")
+        debug_assert!(std::str::from_utf8(bytes).is_ok());
+        // SAFETY: text IDs are only created from valid `&str` inputs.
+        unsafe { std::str::from_utf8_unchecked(bytes) }
     }
 
     /// Reads the 16 network-order octets of a mapped IP address.
@@ -176,38 +167,35 @@ impl ByteDictionary {
     }
 
     pub(super) fn intern_str(&mut self, text: &str) -> Result<u32, &'static str> {
-        self.intern_entry(text.as_bytes(), true)
+        self.intern_entry(text.as_bytes())
     }
 
     pub(super) fn intern_value_str(&mut self, text: &str) -> Result<u32, &'static str> {
         if text.len() <= MAX_INTERNED_VALUE_LEN {
-            self.intern_entry(text.as_bytes(), true)
+            self.intern_entry(text.as_bytes())
         } else {
-            self.append_entry(text.as_bytes(), true)
+            self.append_entry(text.as_bytes())
         }
     }
 
     pub(crate) fn intern(&mut self, bytes: &[u8]) -> Result<u32, &'static str> {
-        self.intern_entry(bytes, false)
+        self.intern_entry(bytes)
     }
 
-    fn append_entry(&mut self, bytes: &[u8], is_text: bool) -> Result<u32, &'static str> {
+    fn append_entry(&mut self, bytes: &[u8]) -> Result<u32, &'static str> {
         let id = u32::try_from(self.entries.len())
             .map_err(|_| "document batch dictionary entry count exceeds u32::MAX")?;
         let slice = self.bytes.append(bytes)?;
         self.entries.push(slice);
-        if is_text && id as usize == self.text_prefix_len {
-            self.text_prefix_len += 1;
-        }
         Ok(id)
     }
 
-    fn intern_entry(&mut self, bytes: &[u8], is_text: bool) -> Result<u32, &'static str> {
+    fn intern_entry(&mut self, bytes: &[u8]) -> Result<u32, &'static str> {
         let hash = hash_bytes(bytes);
         if let Some(&id) = self.lookup.find(hash, |id| self.get_bytes(*id) == bytes) {
             return Ok(id);
         }
-        let id = self.append_entry(bytes, is_text)?;
+        let id = self.append_entry(bytes)?;
         self.lookup.insert_unique(hash, id, |id| {
             hash_bytes(self.bytes.get(self.entries[*id as usize]))
         });
@@ -223,14 +211,8 @@ impl ByteDictionary {
             }
         }
         self.entries.truncate(len);
-        self.text_prefix_len = self.text_prefix_len.min(len);
         let last = self.entries.iter().rev().find(|s| s.len > 0).copied();
         self.bytes.truncate_after(last);
-    }
-
-    pub(crate) fn freeze(&mut self) {
-        self.bytes.freeze();
-        self.entries.shrink_to_fit();
     }
 
     /// Retained heap bytes across stored bytes, offset index, and lookup table.
@@ -264,7 +246,6 @@ fn test_byte_slabs_rollover_truncate_and_oversized() {
     let slice_big = slabs.append(&oversized).unwrap();
     let slice_tail = slabs.append(b"x").unwrap();
     assert_eq!(slabs.slabs.len(), 3);
-    slabs.freeze();
     assert_eq!(slabs.get(slice_a), chunk_a.as_slice());
     assert_eq!(slabs.get(slice_big), oversized.as_slice());
     assert_eq!(slabs.get(slice_tail), b"x");

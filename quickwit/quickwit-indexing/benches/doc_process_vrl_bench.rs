@@ -58,7 +58,7 @@ fn bench_converter(
         .unwrap();
         b.iter(|| {
             let docs = converter.process_docs(lines.iter().cloned());
-            let data = converter.take_frozen_doc_data();
+            let data = converter.take_doc_data();
             (docs, data)
         })
     });

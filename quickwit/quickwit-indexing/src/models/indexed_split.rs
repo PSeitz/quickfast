@@ -356,7 +356,7 @@ mod tests {
         let mut batch = QuickwitDocBatch::default();
         batch.parse(br#"{"id":42}"#)?;
         let (_, doc) = batch.map_pending(&mapper).into_iter().next().unwrap().1?;
-        let doc_data = batch.take_frozen_data();
+        let doc_data = batch.take_data();
         let split_scratch_directory = TempDirectory::for_test();
         let controlled_directory = ControlledDirectory::new(
             open_split_scratch_directory(split_scratch_directory.path(), Advice::Normal)?,

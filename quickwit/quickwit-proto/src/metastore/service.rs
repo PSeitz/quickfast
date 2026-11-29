@@ -85,6 +85,7 @@ macro_rules! for_each_unary_metastore_rpc {
     };
 }
 
+#[cfg(any(test, feature = "testsuite"))]
 pub(super) use for_each_unary_metastore_rpc;
 
 #[cfg_attr(any(test, feature = "testsuite"), mockall::automock)]

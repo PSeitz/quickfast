@@ -320,17 +320,16 @@ impl DocumentConverter {
     }
 
     /// Borrows the open shared dictionary and encoded node buffer for documents processed since
-    /// the last [`take_frozen_doc_data`](Self::take_frozen_doc_data).
+    /// the last [`take_doc_data`](Self::take_doc_data).
     #[inline]
     pub fn doc_data(&self) -> &QuickwitDocData {
         self.doc_batch.doc_data()
     }
 
-    /// Freezes and takes the shared [`QuickwitDocData`] accumulated across all processed
-    /// documents, resetting the converter's dictionary and node buffer for the next indexing
-    /// window.
-    pub fn take_frozen_doc_data(&mut self) -> Arc<QuickwitDocData> {
-        self.doc_batch.take_frozen_data()
+    /// Takes the shared [`QuickwitDocData`] accumulated across all processed documents, resetting
+    /// the converter's dictionary and node buffer for the next indexing window.
+    pub fn take_doc_data(&mut self) -> Arc<QuickwitDocData> {
+        self.doc_batch.take_data()
     }
 
     /// Parses and maps a single raw document into the converter's open [`QuickwitDocData`].
@@ -339,9 +338,8 @@ impl DocumentConverter {
     }
 
     /// Parses and maps raw documents into the converter's open [`QuickwitDocData`] without
-    /// freezing or resetting the dictionary. Call
-    /// [`take_frozen_doc_data`](Self::take_frozen_doc_data) when finalizing splits for the current
-    /// indexing window.
+    /// resetting the dictionary. Call [`take_doc_data`](Self::take_doc_data) when finalizing
+    /// splits for the current indexing window.
     pub fn process_docs(&mut self, raw_docs: impl IntoIterator<Item = Bytes>) -> Vec<ProcessedDoc> {
         let mut otlp_payload_lens = Vec::new();
         for raw_doc in raw_docs {
@@ -438,7 +436,7 @@ mod tests {
         ]);
 
         assert_eq!(processed_docs.len(), 2);
-        let doc_data = converter.take_frozen_doc_data();
+        let doc_data = converter.take_doc_data();
         assert!(!doc_data.is_empty());
         assert_eq!(processed_docs[0].num_bytes, raw_doc.len());
         assert_eq!(
@@ -535,7 +533,7 @@ mod tests {
         .unwrap();
         let processed = converter.process_docs([Bytes::from_static(b"hello world")]);
         assert_eq!(processed.len(), 1);
-        let doc_data = converter.take_frozen_doc_data();
+        let doc_data = converter.take_doc_data();
         let named: NamedFieldDocument = processed
             .into_iter()
             .next()
@@ -563,7 +561,7 @@ mod tests {
             br#"{"body":"hello","timestamp":1628837062}"#,
         )]);
         assert_eq!(processed.len(), 1);
-        let doc_data = converter.take_frozen_doc_data();
+        let doc_data = converter.take_doc_data();
         let named: NamedFieldDocument = processed
             .into_iter()
             .next()

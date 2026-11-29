@@ -82,12 +82,6 @@ impl QuickwitDocData {
         std::mem::size_of::<Self>() + self.dictionary.mem_usage() + self.nodes.mem_usage()
     }
 
-    /// Shrinks backing buffers for read-only use while keeping the key lookup table intact.
-    pub fn freeze(&mut self) {
-        self.dictionary.freeze();
-        self.nodes.freeze();
-    }
-
     /// Returns `true` if no document nodes have been encoded into this buffer.
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()

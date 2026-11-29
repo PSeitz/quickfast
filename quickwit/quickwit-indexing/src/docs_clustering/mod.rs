@@ -54,55 +54,29 @@ const DEFAULT_MAX_GROUPING_TOKENS: usize = 50;
 
 struct PathLookup {
     segments: Vec<String>,
-    // Lazily resolved against the indexing window's shared `ByteDictionary`.
-    key_ids: Vec<Option<u32>>,
-    resolved: Option<Vec<u32>>,
+    // Resolved prefix of `segments` against the indexing window's shared `ByteDictionary`.
+    key_ids: Vec<u32>,
 }
 
 impl PathLookup {
     fn new(path: &str) -> Self {
         let segments: Vec<String> = path.split('.').map(str::to_string).collect();
-        let key_ids = vec![None; segments.len()];
-        Self {
-            segments,
-            key_ids,
-            resolved: None,
-        }
+        let key_ids = Vec::with_capacity(segments.len());
+        Self { segments, key_ids }
     }
 
     fn resolve(&mut self, dict: &ByteDictionary) -> Option<&[u32]> {
-        if self.resolved.is_none() {
-            let mut all_resolved = true;
-            for (segment, slot) in self.segments.iter().zip(self.key_ids.iter_mut()) {
-                if slot.is_none() {
-                    *slot = dict.lookup_key_id(segment);
-                    if slot.is_none() {
-                        all_resolved = false;
-                    }
-                }
-            }
-            if !all_resolved {
-                return None;
-            }
-            let ids: Vec<u32> = self
-                .key_ids
-                .iter()
-                .map(|id| id.expect("all path segments resolved"))
-                .collect();
-            self.resolved = Some(ids);
+        while self.key_ids.len() < self.segments.len() {
+            let key_id = dict.lookup_key_id(&self.segments[self.key_ids.len()])?;
+            self.key_ids.push(key_id);
         }
-        self.resolved.as_deref()
+        Some(&self.key_ids)
     }
 
     fn mem_usage(&self) -> usize {
         self.segments.capacity() * size_of::<String>()
             + self.segments.iter().map(String::capacity).sum::<usize>()
-            + self.key_ids.capacity() * size_of::<Option<u32>>()
-            + self
-                .resolved
-                .as_ref()
-                .map(|ids| ids.capacity() * size_of::<u32>())
-                .unwrap_or(0)
+            + self.key_ids.capacity() * size_of::<u32>()
     }
 }
 

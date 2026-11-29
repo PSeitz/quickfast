@@ -54,7 +54,7 @@ fn map_docs(
         .into_iter()
         .map(|(_, res)| res.unwrap().1)
         .collect();
-    (batch.take_frozen_data(), mapped)
+    (batch.take_data(), mapped)
 }
 
 fn processed_doc(doc: MappedDoc) -> ProcessedDoc {
@@ -190,7 +190,7 @@ fn test_clustering_lazy_path_key_id_resolution_across_open_dictionary() -> anyho
         let doc = batch.map_pending(&mapper).pop().unwrap().1?;
         split_builder.add_document(processed_doc(doc.1), batch.doc_data())?;
     }
-    let split = split_builder.finalize(batch.take_frozen_data())?;
+    let split = split_builder.finalize(batch.take_data())?;
     let reader = split.index.reader()?;
     let searcher = reader.searcher();
     let body = split.index.schema().get_field("body")?;

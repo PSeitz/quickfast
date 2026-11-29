@@ -509,7 +509,7 @@ pub async fn local_ingest_docs_cli(args: LocalIngestDocsArgs) -> anyhow::Result<
         }
     }
 
-    let doc_data = converter.take_frozen_doc_data();
+    let doc_data = converter.take_doc_data();
     let tag_fields = doc_mapper.tag_named_fields()?;
     let mut staged_split_ids = Vec::with_capacity(builders.len());
     for (_, builder) in builders {

@@ -277,7 +277,7 @@ impl SplitBuilders {
     }
 
     pub fn take_splits(&mut self) -> (Arc<QuickwitDocData>, Option<GaugeGuard>, Vec<SplitWriter>) {
-        let doc_data = self.converter.take_frozen_doc_data();
+        let doc_data = self.converter.take_doc_data();
         let mut doc_data_memory = self.doc_data_memory.take();
         if let Some(guard) = &mut doc_data_memory {
             guard.increment(doc_data.mem_usage() as f64 - guard.delta());

@@ -118,10 +118,6 @@ feuer_memory_used_bytes:
   module: quickwit_storage::storage_cache::metrics::declarations
   kind: gauge
   description: Allocation bytes charged to cached objects plus idle buffer capacity
-quickwit_actor_inboxes_count:
-  module: quickwit_actors::mailbox
-  kind: gauge
-  description: overall count of actors
 quickwit_build_info:
   module: quickwit_cli::metrics
   kind: gauge
@@ -321,7 +317,7 @@ quickwit_indexing_ingesthree_memory_flushes_total:
 quickwit_indexing_ingesthree_worker_failures_total:
   module: quickwit_indexing::ingesthree::metrics
   kind: counter
-  description: Worker runs ending with an error, panic, or unexpected exit, by reason.
+  description: Worker runs ending with an error or panic, by reason.
 quickwit_indexing_ingesthree_worker_restarts_total:
   module: quickwit_indexing::ingesthree::metrics
   kind: counter

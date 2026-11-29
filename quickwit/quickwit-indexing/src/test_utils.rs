@@ -139,7 +139,7 @@ impl TestSandbox {
                 .into_iter()
                 .map(|doc| Bytes::from(doc.to_string())),
         );
-        let doc_data = converter.take_frozen_doc_data();
+        let doc_data = converter.take_doc_data();
 
         let delete_opstamp = self
             .metastore

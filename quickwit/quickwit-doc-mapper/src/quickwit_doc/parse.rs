@@ -139,15 +139,15 @@ impl QuickwitDocBatch {
     }
 
     /// Borrows the open shared dictionary and node buffer accumulated since the last
-    /// [`take_frozen_data`](Self::take_frozen_data).
+    /// [`take_data`](Self::take_data).
     #[inline]
     pub fn doc_data(&self) -> &QuickwitDocData {
         &self.data
     }
 
     /// Maps all parsed documents currently queued in this batch against the open
-    /// [`QuickwitDocData`] without freezing or resetting the dictionary, so subsequent calls
-    /// continue sharing the same dictionary IDs until [`take_frozen_data`](Self::take_frozen_data)
+    /// [`QuickwitDocData`] without resetting the dictionary, so subsequent calls
+    /// continue sharing the same dictionary IDs until [`take_data`](Self::take_data)
     /// is called.
     pub fn map_pending(&mut self, mapper: &DocMapper) -> Vec<PendingMappedEntry> {
         let mut results = Vec::with_capacity(self.docs.len());
@@ -183,22 +183,20 @@ impl QuickwitDocBatch {
         results
     }
 
-    /// Freezes and takes the accumulated [`QuickwitDocData`], resetting the internal dictionary
-    /// and node buffer for the next indexing window while retaining parser scratch buffers.
-    pub fn take_frozen_data(&mut self) -> Arc<QuickwitDocData> {
-        let mut data = std::mem::take(&mut self.data);
-        data.freeze();
-        Arc::new(data)
+    /// Takes the accumulated [`QuickwitDocData`], resetting the internal dictionary and node
+    /// buffer for the next indexing window while retaining parser scratch buffers.
+    pub fn take_data(&mut self) -> Arc<QuickwitDocData> {
+        Arc::new(std::mem::take(&mut self.data))
     }
 
-    /// Maps all roots, freezes the dictionary, and attaches the frozen [`QuickwitDocData`] to each
-    /// returned [`QuickwitDoc`]. Resets the batch while retaining scratch buffers for reuse.
+    /// Maps all roots and attaches the shared [`QuickwitDocData`] to each returned
+    /// [`QuickwitDoc`]. Resets the batch while retaining scratch buffers for reuse.
     pub fn map<'a>(
         &mut self,
         mapper: &'a DocMapper,
     ) -> impl ExactSizeIterator<Item = MappedEntry> + use<'a> {
         let results = self.map_pending(mapper);
-        let data = self.take_frozen_data();
+        let data = self.take_data();
         results.into_iter().map(move |(len, result)| {
             (
                 len,
