@@ -29,7 +29,8 @@ use quickwit_proto::search::{
     SearchPlanResponse, SearchRequest, SearchResponse, SnippetRequest,
 };
 use quickwit_storage::{
-    SearchSplitCache, StorageResolver, attach_storage_cache_access_trace, open_storage_cache,
+    SearchSplitCache, SplitStorageReader, Storage, StorageDebouncer, StorageResolver,
+    attach_storage_cache_access_trace, open_storage_cache,
 };
 use tantivy::aggregation::AggregationLimitsGuard;
 
@@ -416,6 +417,8 @@ pub struct SearcherContext {
     pub split_cache_opt: Option<Arc<SearchSplitCache>>,
     /// Cache for split byte ranges, with optional disk storage.
     pub storage_cache_opt: Option<feuer::Cache>,
+    /// Node-global debouncer deduplicating concurrent slice and stream reads across splits.
+    pub storage_debouncer: Arc<StorageDebouncer>,
     /// List fields cache. Caches the raw fields-metadata blob for a given split.
     pub list_fields_cache: ListFieldsCache,
     /// The aggregation limits are passed to limit the memory usage.
@@ -492,9 +495,27 @@ impl SearcherContext {
             list_fields_cache,
             split_cache_opt,
             storage_cache_opt,
+            storage_debouncer: Arc::new(StorageDebouncer::default()),
             aggregation_limit,
             lambda_invoker,
         }
+    }
+
+    /// Constructs a [`SplitStorageReader`] wired with this searcher's storage cache, optional
+    /// whole-split cache, global debouncer, and timeout policy.
+    pub fn split_storage_reader(&self, backend: Arc<dyn Storage>) -> SplitStorageReader {
+        let mut reader =
+            SplitStorageReader::new(backend).with_debouncer(self.storage_debouncer.clone());
+        if let Some(storage_cache) = &self.storage_cache_opt {
+            reader = reader.with_storage_cache(storage_cache.clone());
+        }
+        if let Some(split_cache) = &self.split_cache_opt {
+            reader = reader.with_split_cache(split_cache.clone());
+        }
+        if let Some(timeout_policy) = &self.searcher_config.storage_timeout_policy {
+            reader = reader.with_timeout_policy(timeout_policy.clone());
+        }
+        reader
     }
 
     /// Open separate storage, partial-response, and predicate caches with shared disk I/O

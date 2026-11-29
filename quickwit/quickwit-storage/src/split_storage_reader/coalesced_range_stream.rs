@@ -18,15 +18,21 @@ use std::ops::Range;
 use std::path::Path;
 
 use futures::stream::{BoxStream, StreamExt, TryStreamExt};
-use quickwit_storage::{OwnedBytes, Storage};
+use tantivy::directory::OwnedBytes;
 use tantivy_common::VInt;
-use tokio::io::{AsyncReadExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
+
+use super::SplitStorageReader;
+use crate::storage_cache::try_get_slice_from_storage_cache;
 
 // Bridge byte gaps up to this size into the same download to issue fewer storage requests.
 const MAX_GAP_BYTES: usize = 4 * 1024 * 1024;
 // Yield after coalescing this many ranges so Tokio workers stay responsive and observe
 // cancellation on large range lists.
 const COALESCE_YIELD_INTERVAL: usize = 4_096;
+// Per-range `storage_cache` lookups are only worthwhile for small range lists; larger automaton
+// queries skip per-range lookups and go straight to range coalescing.
+const MAX_STORAGE_CACHE_LOOKUP_RANGES: usize = 9;
 
 /// Delta-encoded `(gap, len)` `VInt` pairs for one download.
 ///
@@ -83,9 +89,68 @@ async fn coalesce_ranges(
     Some((download_range, encoded_ranges))
 }
 
+/// Streams `ranges` from `path` in input order.
+///
+/// Checks `storage_cache` per range when fewer than 10 ranges are requested, coalescing misses
+/// above `debouncer`. Larger range lists skip `storage_cache` lookups and coalesce directly.
+pub(super) fn stream_ranges<'a>(
+    reader: &'a SplitStorageReader,
+    path: &'a Path,
+    mut ranges: Box<dyn Iterator<Item = Range<usize>> + Send>,
+) -> BoxStream<'a, io::Result<OwnedBytes>> {
+    let Some(cache) = &reader.storage_cache else {
+        return download_ranges(reader, path, ranges);
+    };
+    futures::stream::once(async move {
+        let mut head = Vec::with_capacity(MAX_STORAGE_CACHE_LOOKUP_RANGES + 1);
+        for range in ranges.by_ref().take(MAX_STORAGE_CACHE_LOOKUP_RANGES + 1) {
+            head.push(range);
+        }
+        if head.len() > MAX_STORAGE_CACHE_LOOKUP_RANGES {
+            let all_ranges = Box::new(head.into_iter().chain(ranges));
+            return io::Result::Ok(download_ranges(reader, path, all_ranges));
+        }
+        let slots = futures::future::try_join_all(head.iter().map(|range| {
+            try_get_slice_from_storage_cache(cache, reader.backend.uri(), path, range)
+        }))
+        .await?;
+        let misses: Vec<Range<usize>> = head
+            .into_iter()
+            .zip(&slots)
+            .filter_map(|(range, cached)| cached.is_none().then_some(range))
+            .collect();
+        let miss_stream = download_ranges(reader, path, Box::new(misses.into_iter()));
+        let interleaved = futures::stream::try_unfold(
+            (slots.into_iter(), miss_stream),
+            |(mut slots, mut miss_stream)| async move {
+                let Some(slot) = slots.next() else {
+                    return Ok(None);
+                };
+                let bytes = match slot {
+                    Some(cached_bytes) => cached_bytes,
+                    None => miss_stream.try_next().await?.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "coalesced miss stream ended early",
+                        )
+                    })?,
+                };
+                Ok(Some((bytes, (slots, miss_stream))))
+            },
+        )
+        .boxed();
+        Ok(interleaved)
+    })
+    .try_flatten()
+    .boxed()
+}
+
 /// Download nearby ranges together and yield each range's bytes in input order.
-pub(super) fn download_ranges<'a>(
-    storage: &'a dyn Storage,
+///
+/// Opens each coalesced download through [`SplitStorageReader::get_slice_stream_uncached`]
+/// (sitting directly above the debouncer).
+fn download_ranges<'a>(
+    reader: &'a SplitStorageReader,
     path: &'a Path,
     ranges: Box<dyn Iterator<Item = Range<usize>> + Send>,
 ) -> BoxStream<'a, io::Result<OwnedBytes>> {
@@ -93,7 +158,13 @@ pub(super) fn download_ranges<'a>(
         let Some((download_range, encoded_ranges)) = coalesce_ranges(&mut ranges).await else {
             return io::Result::Ok(None);
         };
-        let stream = storage.get_slice_stream(path, download_range).await?;
+        let stream: Box<dyn AsyncRead + Send + Unpin> = if download_range.is_empty() {
+            Box::new(tokio::io::empty())
+        } else {
+            reader
+                .get_slice_stream_uncached(path, download_range)
+                .await?
+        };
         let download = futures::stream::try_unfold(
             (BufReader::new(stream), encoded_ranges),
             |(mut reader, mut encoded_ranges)| async move {
@@ -126,10 +197,13 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use quickwit_storage::{MockStorage, StorageErrorKind};
+    use bytesize::ByteSize;
+    use quickwit_common::uri::Uri;
+    use quickwit_config::StorageCacheConfig;
     use tokio::io::AsyncWriteExt;
 
     use super::*;
+    use crate::{FeuerIoQueues, MockStorage, StorageErrorKind, open_storage_cache};
 
     #[tokio::test]
     async fn emits_in_order_across_gaps_and_overlaps() {
@@ -143,12 +217,10 @@ mod tests {
                 assert_eq!(range, expected_downloads.next().unwrap());
                 Ok(Box::new(&content[range]))
             });
+        let reader = SplitStorageReader::new(Arc::new(storage));
         let ranges = [3..5, 8..11, 8..11, 1..3];
-        let mut stream = download_ranges(
-            &storage,
-            Path::new("file"),
-            Box::new(ranges.clone().into_iter()),
-        );
+        let mut stream =
+            reader.stream_ranges(Path::new("file"), Box::new(ranges.clone().into_iter()));
         for range in ranges {
             assert_eq!(
                 stream.try_next().await.unwrap().unwrap().as_slice(),
@@ -176,10 +248,11 @@ mod tests {
                 assert_eq!(range, expected_downloads.next().unwrap());
                 Ok(Box::new(tokio::io::repeat(7u8).take(range.len() as u64)))
             });
+        let reader = SplitStorageReader::new(Arc::new(storage));
         let ranges = (0..NUM_CONTIGUOUS_RANGES)
             .map(|i| i * RANGE_LEN..(i + 1) * RANGE_LEN)
             .chain([at_gap_limit, past_gap_limit]);
-        let mut stream = download_ranges(&storage, Path::new("file"), Box::new(ranges));
+        let mut stream = reader.stream_ranges(Path::new("file"), Box::new(ranges));
         for _ in 0..NUM_CONTIGUOUS_RANGES + 2 {
             let bytes = stream.try_next().await.unwrap().unwrap();
             assert_eq!((bytes.len(), bytes[0]), (RANGE_LEN, 7));
@@ -199,16 +272,17 @@ mod tests {
             .inspect(move |_| {
                 pulled_counter.fetch_add(1, Ordering::Relaxed);
             });
-        let (reader, mut writer) = tokio::io::duplex(range_len);
+        let (reader_pipe, mut writer) = tokio::io::duplex(range_len);
         let mut storage = MockStorage::default();
         storage
             .expect_get_slice_stream()
             .once()
             .return_once(move |_, range| {
                 assert_eq!(range, 0..num_first_download_ranges * range_len);
-                Ok(Box::new(reader))
+                Ok(Box::new(reader_pipe))
             });
-        let mut stream = download_ranges(&storage, Path::new("file"), Box::new(ranges));
+        let reader = SplitStorageReader::new(Arc::new(storage));
+        let mut stream = reader.stream_ranges(Path::new("file"), Box::new(ranges));
         assert_eq!(num_pulled_ranges.load(Ordering::Relaxed), 0);
         // Send only the first range. Waiting for the whole download would stall.
         let first_range_bytes = vec![42u8; range_len];
@@ -241,16 +315,16 @@ mod tests {
                 1 => Ok(Box::new(&b"0123"[..])),
                 _ => Ok(Box::new(&b"012345678"[..])),
             });
+        let reader = SplitStorageReader::new(Arc::new(storage));
         let mut missing_stream =
-            download_ranges(&storage, Path::new("file"), Box::new(std::iter::once(0..1)));
+            reader.stream_ranges(Path::new("file"), Box::new(std::iter::once(0..1)));
         assert_eq!(
             missing_stream.try_next().await.unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
         // Truncated in gap (start=1, 4 bytes) and in range (start=2, 9 bytes).
         for start in [1, 2] {
-            let mut stream = download_ranges(
-                &storage,
+            let mut stream = reader.stream_ranges(
                 Path::new("file"),
                 Box::new([start..start + 2, start + 8..start + 10].into_iter()),
             );
@@ -260,6 +334,76 @@ mod tests {
                 io::ErrorKind::UnexpectedEof
             );
             assert!(stream.try_next().await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn checks_storage_cache_only_below_ten_ranges() {
+        let content = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let storage_cache = open_storage_cache(
+            &StorageCacheConfig {
+                directory: None,
+                disk_capacity: ByteSize::b(0),
+                memory_capacity: ByteSize::mib(1),
+            },
+            &FeuerIoQueues::default(),
+        )
+        .unwrap();
+        let mut storage = MockStorage::default();
+        storage
+            .expect_uri()
+            .return_const(Uri::for_test("ram:///stream-cache-test"));
+        // Seed 2..4 in storage_cache via get_slice.
+        storage
+            .expect_get_slice_into()
+            .once()
+            .returning(move |_, range, buf| {
+                buf.copy_from_slice(&content[range]);
+                Ok(())
+            });
+        // First stream (< 10 ranges): 2..4 hits storage_cache; misses [0..2, 6..8] coalesce to
+        // 0..8. Second stream (>= 10 ranges): skips storage_cache; all 10 ranges coalesce to 0..20.
+        let mut expected_streams = [0..8, 0..20].into_iter();
+        storage
+            .expect_get_slice_stream()
+            .times(2)
+            .returning(move |_, range| {
+                assert_eq!(range, expected_streams.next().unwrap());
+                Ok(Box::new(&content[range]))
+            });
+        let reader = SplitStorageReader::new(Arc::new(storage)).with_storage_cache(storage_cache);
+        let path = Path::new("split.split");
+
+        // Warm 2..4 into storage_cache.
+        assert_eq!(
+            reader.get_slice(path, 2..4).await.unwrap().as_slice(),
+            b"23"
+        );
+
+        // Fewer than 10 ranges: serves 2..4 from cache and coalesces misses [0..2, 6..8].
+        let small_ranges = [0..2, 2..4, 6..8];
+        let small_results: Vec<_> = reader
+            .stream_ranges(path, Box::new(small_ranges.into_iter()))
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            small_results
+                .iter()
+                .map(|b| b.as_slice())
+                .collect::<Vec<_>>(),
+            vec![&b"01"[..], &b"23"[..], &b"67"[..]]
+        );
+
+        // 10 ranges: bypasses storage_cache even though 2..4 is cached.
+        let ten_ranges: Vec<_> = (0..10).map(|i| i * 2..(i + 1) * 2).collect();
+        let large_results: Vec<_> = reader
+            .stream_ranges(path, Box::new(ten_ranges.clone().into_iter()))
+            .try_collect()
+            .await
+            .unwrap();
+        for (range, bytes) in ten_ranges.into_iter().zip(large_results) {
+            assert_eq!(bytes.as_slice(), &content[range]);
         }
     }
 }

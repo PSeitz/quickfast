@@ -16,31 +16,23 @@ use std::fmt;
 use std::hash::Hash;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 
 use ahash::HashMap;
-use async_trait::async_trait;
 use futures::future::{BoxFuture, Shared, WeakShared};
 use futures::{Future, FutureExt};
 use quickwit_common::uri::Uri;
 use tantivy::directory::OwnedBytes;
 use tokio::io::AsyncRead;
 
-use crate::storage::SendableAsync;
-use crate::{BulkDeleteError, ListObjectsStream, Storage, StorageResult};
+use crate::StorageResult;
 
 mod stream;
 use stream::StreamDebouncer;
 
-/// The AsyncDebouncer debounces inflight Futures, so that concurrent async request to the same data
-/// source can be deduplicated.
-///
-/// Since we pass the Future potentially to multiple consumer, everything needs to be cloneable. The
-/// data and the future. This is reflected on the generic type bounds for the value V: Clone.
-///
-/// Since most Futures return an Result<V, Error>, this also encompasses the error.
-pub struct AsyncDebouncer<K, V: Clone> {
+/// Debounces inflight futures so that concurrent async requests for the same key are deduplicated.
+struct AsyncDebouncer<K, V: Clone> {
     cache: Mutex<HashMap<K, WeakShared<BoxFuture<'static, V>>>>,
     /// Number of inserts performed since the last full garbage-collection scan.
     ///
@@ -66,11 +58,8 @@ impl<K, V: Clone> Default for AsyncDebouncer<K, V> {
 const CLEANUP_INTERVAL: usize = 1_024;
 
 impl<K: Hash + Eq + Clone, V: Clone> AsyncDebouncer<K, V> {
-    /// Returns the number of entries in the debouncing cache.
-    ///
-    /// This is always greater than the number of inflight futures, and smaller
-    /// than that number + CLEANUP_INTERVAL + 1.
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.cache.lock().unwrap().len()
     }
 
@@ -95,9 +84,6 @@ impl<K: Hash + Eq + Clone, V: Clone> AsyncDebouncer<K, V> {
         T: FnOnce() -> F,
         F: Future<Output = V> + Send + 'static,
     {
-        // `created` distinguishes the caller that actually built the entry (and is therefore
-        // responsible for removing it once the future resolves) from callers that merely joined
-        // an already-inflight future.
         let mut debouncing_cache_guard = self.cache.lock().unwrap();
 
         // A stale entry (left behind by a cancelled future) fails to upgrade and is simply
@@ -129,120 +115,54 @@ impl<K: Hash + Eq + Clone, V: Clone> AsyncDebouncer<K, V> {
     }
 }
 
-type DebouncerKey = (PathBuf, Range<usize>);
+pub(super) type DebouncerKey = (Uri, PathBuf, Range<usize>);
 
-/// Just to keep in mind there is a race condition on debouncing, when combined with delete
+/// Deduplicates concurrent immutable storage reads (both buffered slices and streams) keyed by
+/// `(storage_uri, path, byte_range)`.
 ///
-/// All on the same key
-/// start get R1
-/// start delete R2
-/// end delete R2
-/// start get R3
-/// end get R1
-/// end get R3
-///
-/// ==> R3 would return the cached result, although the resource has been deleted.
-pub(crate) struct DebouncedStorage<T> {
-    // wrap both in Arc, because the Future is stored in the cache, which has 'static lifetime
-    // associated
-    underlying: Arc<T>,
-    slice_debouncer: Arc<AsyncDebouncer<DebouncerKey, StorageResult<OwnedBytes>>>,
-    stream_debouncer: StreamDebouncer,
+/// Only intended for immutable objects such as split files. Because keys include the storage
+/// [`Uri`], a single `StorageDebouncer` can be shared across all indices and buckets on a node.
+#[derive(Default)]
+pub struct StorageDebouncer {
+    buffered: AsyncDebouncer<DebouncerKey, StorageResult<OwnedBytes>>,
+    stream: StreamDebouncer,
 }
 
-impl<T> fmt::Debug for DebouncedStorage<T> {
+impl fmt::Debug for StorageDebouncer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DebouncedStorage").finish()
+        f.debug_struct("StorageDebouncer").finish()
     }
 }
 
-impl<T: Storage> DebouncedStorage<T> {
-    pub(crate) fn new(underlying: T) -> Self {
-        Self {
-            underlying: Arc::new(underlying),
-            slice_debouncer: Arc::new(AsyncDebouncer::default()),
-            stream_debouncer: StreamDebouncer::default(),
-        }
-    }
-}
-
-#[async_trait]
-impl<T: Storage> Storage for DebouncedStorage<T> {
-    async fn check_connectivity(&self) -> anyhow::Result<()> {
-        self.underlying.check_connectivity().await
-    }
-
-    async fn put(
+impl StorageDebouncer {
+    pub(crate) async fn get_slice<F, Fut>(
         &self,
-        path: &Path,
-        payload: Box<dyn crate::PutPayload>,
-    ) -> crate::StorageResult<()> {
-        self.underlying.put(path, payload).await
-    }
-
-    async fn copy_to(&self, path: &Path, output: &mut dyn SendableAsync) -> StorageResult<()> {
-        self.underlying.copy_to(path, output).await
-    }
-
-    async fn get_slice(&self, path: &Path, range: Range<usize>) -> StorageResult<OwnedBytes> {
-        let (debouncer, underlying) = (self.slice_debouncer.clone(), self.underlying.clone());
-        let key = (path.to_owned(), range);
-        debouncer
-            .get_or_create(key.clone(), || async move {
-                underlying.get_slice(&key.0, key.1).await
-            })
-            .await
-    }
-
-    async fn get_slice_into(
-        &self,
+        uri: &Uri,
         path: &Path,
         range: Range<usize>,
-        buffer: &mut [u8],
-    ) -> StorageResult<()> {
-        // Forward caller-owned buffers directly to preserve backend accounting and streaming.
-        self.underlying.get_slice_into(path, range, buffer).await
+        fetch: F,
+    ) -> StorageResult<OwnedBytes>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = StorageResult<OwnedBytes>> + Send + 'static,
+    {
+        let key = (uri.clone(), path.to_owned(), range);
+        self.buffered.get_or_create(key, fetch).await
     }
 
-    async fn get_slice_stream(
+    pub(crate) async fn get_slice_stream<F, Fut>(
         &self,
+        uri: &Uri,
         path: &Path,
         range: Range<usize>,
-    ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>> {
-        self.stream_debouncer
-            .get_slice_stream(self.underlying.clone(), path, range)
-            .await
-    }
-
-    async fn delete(&self, path: &Path) -> StorageResult<()> {
-        self.underlying.delete(path).await
-    }
-
-    async fn bulk_delete<'a>(&self, paths: &[&'a Path]) -> Result<(), BulkDeleteError> {
-        self.underlying.bulk_delete(paths).await
-    }
-
-    fn list(&self, prefix: &Path) -> ListObjectsStream {
-        self.underlying.list(prefix)
-    }
-
-    async fn get_all(&self, path: &Path) -> StorageResult<OwnedBytes> {
-        let (debouncer, underlying) = (self.slice_debouncer.clone(), self.underlying.clone());
-        let key = (path.to_owned(), 0..usize::MAX);
-        debouncer
-            .get_or_create(
-                key.clone(),
-                || async move { underlying.get_all(&key.0).await },
-            )
-            .await
-    }
-
-    fn uri(&self) -> &Uri {
-        self.underlying.uri()
-    }
-
-    async fn file_num_bytes(&self, path: &Path) -> StorageResult<u64> {
-        self.underlying.file_num_bytes(path).await
+        open_stream: F,
+    ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = StorageResult<Box<dyn AsyncRead + Send + Unpin>>> + Send + 'static,
+    {
+        let key = (uri.clone(), path.to_owned(), range);
+        self.stream.get_slice_stream(key, open_stream).await
     }
 }
 
@@ -262,34 +182,14 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
-    async fn test_get_slice_into_forwards_to_backend() {
-        let mut backend = crate::MockStorage::new();
-        backend.expect_get_slice_stream().never();
-        backend
-            .expect_get_slice_into()
-            .times(1)
-            .returning(|path, range, buffer| {
-                assert_eq!(path, Path::new("object"));
-                assert_eq!(range, 2..5);
-                buffer.copy_from_slice(b"abc");
-                Ok(())
-            });
-        let storage = DebouncedStorage::new(backend);
-        let mut buffer = [0; 3];
-        storage
-            .get_slice_into(Path::new("object"), 2..5, &mut buffer)
-            .await
-            .unwrap();
-        assert_eq!(&buffer, b"abc");
-    }
-
     #[test]
     fn test_sync_and_send() {
         fn is_sync<T: Sync>() {}
         fn is_send<T: Send>() {}
         is_sync::<AsyncDebouncer<String, Result<String, String>>>();
         is_send::<AsyncDebouncer<String, Result<String, String>>>();
+        is_sync::<StorageDebouncer>();
+        is_send::<StorageDebouncer>();
     }
 
     #[derive(Hash, Clone, Debug, Eq, PartialEq)]

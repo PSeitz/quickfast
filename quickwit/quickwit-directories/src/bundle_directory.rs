@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::{fmt, io};
 
 use quickwit_storage::{
-    BundleFileRanges, OwnedBytes, Storage, StorageErrorKind, StorageResult,
+    BundleFileRanges, OwnedBytes, SplitStorageReader, Storage, StorageErrorKind, StorageResult,
     locate_split_footer_range, strip_split_footer_trailer,
 };
 use tantivy::directory::error::OpenReadError;
@@ -29,7 +29,7 @@ use tantivy::{Directory, HasLen};
 /// `BundleDirectory` is a read-only directory that opens a "split bundle" and serves its files
 /// through Tantivy's [`Directory`] interface.
 ///
-/// It is the `Directory` equivalent of `BundleStorage`.
+/// It is the local-file `Directory` counterpart of `SplitBundle`.
 ///
 /// A split has the following layout (all integer fields are little-endian):
 ///
@@ -99,11 +99,12 @@ pub async fn read_split_footer(
     storage: Arc<dyn Storage>,
     path: &Path,
 ) -> StorageResult<(OwnedBytes, OwnedBytes)> {
-    let split_len = storage.file_num_bytes(path).await?;
-    let footer_range = locate_split_footer_range(storage.as_ref(), path, split_len)
+    let reader = SplitStorageReader::new(storage);
+    let split_len = reader.file_num_bytes(path).await?;
+    let footer_range = locate_split_footer_range(&reader, path, split_len)
         .await
         .map_err(|error| StorageErrorKind::Internal.with_error(error))?;
-    let split_footer_with_trailer = storage
+    let split_footer_with_trailer = reader
         .get_slice(path, footer_range.start as usize..footer_range.end as usize)
         .await?;
     let split_footer =

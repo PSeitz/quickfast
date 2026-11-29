@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::future::Future;
 use std::io;
-use std::ops::Range;
-use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -29,14 +28,15 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 
 use super::{CLEANUP_INTERVAL, DebouncerKey};
-use crate::{Storage, StorageErrorKind, StorageResult};
+use crate::{StorageErrorKind, StorageResult};
 
 const JOIN_WINDOW: Duration = Duration::from_millis(5);
 const CHUNK_NUM_BYTES: usize = 1024 * 1024;
 
-/// Collects concurrent reads for the same path and byte range for 5 ms, then shares one storage
-/// stream across those readers. Each reader buffers at most one chunk. A slow reader pauses the
-/// producer, and dropping the last reader cancels it.
+/// Collects concurrent reads for the same URI, path, and byte range for 5 ms, then shares one
+/// storage stream across those readers. Each reader buffers up to [`READER_CHANNEL_CAPACITY`]
+/// chunks. A slow reader pauses the producer once its buffer fills, and dropping the last reader
+/// cancels it.
 #[derive(Default)]
 pub(super) struct StreamDebouncer {
     // The group map and the count of insertions since the last sweep share one lock.
@@ -61,14 +61,17 @@ struct StreamGroup {
 }
 
 impl StreamDebouncer {
-    pub(super) async fn get_slice_stream<T: Storage>(
+    pub(super) async fn get_slice_stream<F, Fut>(
         &self,
-        storage: Arc<T>,
-        path: &Path,
-        range: Range<usize>,
-    ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>> {
+        key: DebouncerKey,
+        open_stream: F,
+    ) -> StorageResult<Box<dyn AsyncRead + Send + Unpin>>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = StorageResult<Box<dyn AsyncRead + Send + Unpin>>> + Send + 'static,
+    {
         let (open_sender, open_receiver) = oneshot::channel();
-        let group = self.join_or_start_group(storage, (path.to_owned(), range), open_sender);
+        let group = self.join_or_start_group(key, open_sender, open_stream);
         let item_receiver = open_receiver.await.map_err(|_| {
             StorageErrorKind::Internal.with_error(anyhow::anyhow!("stream producer stopped"))
         })??;
@@ -86,12 +89,16 @@ impl StreamDebouncer {
         Ok(Box::new(StreamReader::new(chunks.boxed())))
     }
 
-    fn join_or_start_group<T: Storage>(
+    fn join_or_start_group<F, Fut>(
         &self,
-        storage: Arc<T>,
         key: DebouncerKey,
         mut reader: OpenSender,
-    ) -> Arc<StreamGroup> {
+        open_stream: F,
+    ) -> Arc<StreamGroup>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = StorageResult<Box<dyn AsyncRead + Send + Unpin>>> + Send + 'static,
+    {
         let mut registry = self.groups.lock().unwrap();
         let (groups, inserts_since_cleanup) = &mut *registry;
         if let Some(group) = groups.get(&key).and_then(Weak::upgrade) {
@@ -107,13 +114,7 @@ impl StreamDebouncer {
             .send(reader)
             .expect("receiver is still owned here");
         let task = tokio::spawn(
-            share_stream(
-                storage,
-                key.clone(),
-                join_deadline,
-                joining_readers_receiver,
-            )
-            .in_current_span(),
+            share_stream(open_stream, join_deadline, joining_readers_receiver).in_current_span(),
         );
         let group = Arc::new(StreamGroup {
             _producer_task: AbortOnDropHandle::new(task),
@@ -130,16 +131,18 @@ impl StreamDebouncer {
     }
 }
 
-async fn share_stream<T: Storage>(
-    storage: Arc<T>,
-    key: DebouncerKey,
+async fn share_stream<F, Fut>(
+    open_stream: F,
     join_deadline: Instant,
     mut joining_readers: mpsc::UnboundedReceiver<OpenSender>,
-) {
+) where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = StorageResult<Box<dyn AsyncRead + Send + Unpin>>>,
+{
     tokio::time::sleep_until(join_deadline).await;
     // Callers arriving after this point start a new stream group.
     joining_readers.close();
-    let stream = storage.get_slice_stream(&key.0, key.1).await;
+    let stream = open_stream().await;
     let mut senders = Vec::new();
     while let Some(open_sender) = joining_readers.recv().await {
         match &stream {
@@ -180,18 +183,31 @@ async fn share_stream<T: Storage>(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use futures::poll;
+    use quickwit_common::uri::Uri;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
-    use crate::MockStorage;
-    use crate::debouncer::DebouncedStorage;
+    use crate::debouncer::StorageDebouncer;
+    use crate::{MockStorage, SplitStorageReader};
+
+    fn debounced_reader(backend: MockStorage, uri: &'static str) -> SplitStorageReader {
+        let mut backend = backend;
+        backend.expect_uri().return_const(Uri::for_test(uri));
+        SplitStorageReader::new(Arc::new(backend))
+            .with_debouncer(Arc::new(StorageDebouncer::default()))
+    }
 
     #[tokio::test(start_paused = true)]
-    async fn test_groups_by_path_range_and_fixed_window() {
+    async fn test_groups_by_uri_path_range_and_fixed_window() {
         let start = Instant::now();
-        let mut backend = MockStorage::default();
-        backend
+        let mut backend_a = MockStorage::default();
+        backend_a
+            .expect_uri()
+            .return_const(Uri::for_test("ram:///bucket-a"));
+        backend_a
             .expect_get_slice_stream()
             .times(4)
             .returning(move |path, range| {
@@ -199,23 +215,39 @@ mod tests {
                 let byte = path.to_str().unwrap().as_bytes()[0] + range.start as u8;
                 Ok(Box::new(io::Cursor::new([byte])))
             });
-        let storage = DebouncedStorage::new(backend);
-        let mut first = Box::pin(storage.get_slice_stream(Path::new("a"), 0..1));
+        let mut backend_b = MockStorage::default();
+        backend_b
+            .expect_uri()
+            .return_const(Uri::for_test("ram:///bucket-b"));
+        backend_b
+            .expect_get_slice_stream()
+            .times(1)
+            .returning(move |_, _| {
+                assert!(Instant::now() >= start + JOIN_WINDOW);
+                Ok(Box::new(io::Cursor::new(*b"B")))
+            });
+        let debouncer = Arc::new(StorageDebouncer::default());
+        let reader_a =
+            SplitStorageReader::new(Arc::new(backend_a)).with_debouncer(debouncer.clone());
+        let reader_b = SplitStorageReader::new(Arc::new(backend_b)).with_debouncer(debouncer);
+        let mut first = Box::pin(reader_a.get_slice_stream(Path::new("a"), 0..1));
         assert!(poll!(&mut first).is_pending());
         tokio::time::advance(Duration::from_millis(4)).await;
-        let (first, second) = tokio::join!(first, storage.get_slice_stream(Path::new("a"), 0..1));
+        let (first, second) = tokio::join!(first, reader_a.get_slice_stream(Path::new("a"), 0..1));
         assert_eq!(Instant::now(), start + JOIN_WINDOW);
-        // Late readers and different keys each open a separate stream.
-        let (late, other_path, other_range) = tokio::join!(
-            storage.get_slice_stream(Path::new("a"), 0..1),
-            storage.get_slice_stream(Path::new("z"), 0..1),
-            storage.get_slice_stream(Path::new("a"), 1..2),
+        // Late readers and different keys (including different URIs) each open a separate stream.
+        let (late, other_path, other_range, other_uri) = tokio::join!(
+            reader_a.get_slice_stream(Path::new("a"), 0..1),
+            reader_a.get_slice_stream(Path::new("z"), 0..1),
+            reader_a.get_slice_stream(Path::new("a"), 1..2),
+            reader_b.get_slice_stream(Path::new("a"), 0..1),
         );
         assert_eq!(Instant::now(), start + 2 * JOIN_WINDOW);
-        drop(storage);
+        drop((reader_a, reader_b));
         for (reader, expected) in [
             (first, b'a'),
             (second, b'a'),
+            (other_uri, b'B'),
             (late, b'a'),
             (other_path, b'z'),
             (other_range, b'b'),
@@ -235,7 +267,7 @@ mod tests {
             .expect_get_slice_stream()
             .once()
             .return_once(|_, _| Ok(Box::new(reader)));
-        let storage = DebouncedStorage::new(backend);
+        let storage = debounced_reader(backend, "ram:///bucket");
         let mut cancelled = Box::pin(storage.get_slice_stream(Path::new("cancelled"), 0..3));
         assert!(poll!(&mut cancelled).is_pending());
         drop(cancelled);
@@ -296,7 +328,7 @@ mod tests {
                 })))),
                 _ => panic!("open panic"),
             });
-        let storage = DebouncedStorage::new(backend);
+        let storage = debounced_reader(backend, "ram:///bucket");
         let (first, second) = tokio::join!(
             storage.get_slice_stream(Path::new("file"), 0..10),
             storage.get_slice_stream(Path::new("file"), 0..10),
