@@ -363,13 +363,13 @@ fn stored_source_dynamic_concatenate_and_batch_dedup() -> anyhow::Result<()> {
     let (base64, hex) = (decoded(&first), decoded(&second));
     assert_eq!(base64, [b"\x00\xff\x80".as_slice(), "café".as_bytes(), b""]);
     assert_eq!(base64, hex);
-    let user_key = |doc: &QuickwitDoc| {
+    fn user_key(doc: &QuickwitDoc) -> &str {
         doc.as_object()
             .iter(doc.dictionary())
             .find(|(key, _)| *key == "user")
             .unwrap()
             .0
-    };
+    }
     assert!(std::ptr::eq(user_key(&first), user_key(&second)));
 
     for ((partition, doc), input) in [(p1, first), (p2, second)].iter().zip(&inputs) {
