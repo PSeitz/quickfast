@@ -41,7 +41,7 @@ use crate::no_fsync_mmap_directory::open_split_scratch_directory;
 
 pub struct IndexedSplitBuilder {
     pub split_attrs: SplitAttrs,
-    pub index_writer: SingleSegmentIndexWriter<QuickwitDoc>,
+    index_builder: IndexBuilder,
     pub split_scratch_directory: TempDirectory,
     pub controlled_directory: ControlledDirectory,
     pub doc_clusterer_opt: Option<DocClusterer>,
@@ -156,15 +156,6 @@ impl IndexedSplitBuilder {
             open_split_scratch_directory(split_scratch_directory.path(), Advice::Normal)?;
         let controlled_directory =
             ControlledDirectory::new(split_scratch_mmap_directory, io_controls);
-        let indexing_directory: Box<dyn tantivy::Directory> =
-            if let Some(ram_directory) = &ram_directory_opt {
-                Box::new(ram_directory.clone())
-            } else {
-                Box::new(controlled_directory.clone())
-            };
-
-        let index_writer =
-            index_builder.single_segment_index_writer(indexing_directory, 15_000_000)?;
         Ok(Self {
             split_attrs: SplitAttrs {
                 node_id: pipeline_id.node_id,
@@ -180,7 +171,7 @@ impl IndexedSplitBuilder {
                 delete_opstamp: last_delete_opstamp,
                 num_merge_ops: 0,
             },
-            index_writer,
+            index_builder,
             doc_clusterer_opt,
             buffered_docs: Vec::new(),
             buffered_docs_mem_usage: 0,
@@ -238,6 +229,15 @@ impl IndexedSplitBuilder {
     )]
     pub fn finalize(mut self, doc_data: Arc<QuickwitDocData>) -> anyhow::Result<IndexedSplit> {
         let split_attrs = self.split_attrs;
+        let indexing_directory: Box<dyn tantivy::Directory> =
+            if let Some(ram_directory) = &self.ram_directory_opt {
+                Box::new(ram_directory.clone())
+            } else {
+                Box::new(self.controlled_directory.clone())
+            };
+        let mut index_writer: SingleSegmentIndexWriter<QuickwitDoc> = self
+            .index_builder
+            .single_segment_index_writer(indexing_directory, 15_000_000)?;
         if let Some(doc_clusterer) = self.doc_clusterer_opt.take() {
             let index_label = index_label(&split_attrs.index_uid.index_id);
             let labels = label_values!(
@@ -249,18 +249,17 @@ impl IndexedSplitBuilder {
                 histogram.observe(group_size as f64);
             }
             doc_clusterer.drain(&mut |doc| {
-                self.index_writer
-                    .add_document(doc.into_quickwit_doc(doc_data.clone()))
+                index_writer.add_document(doc.into_quickwit_doc(doc_data.clone()))
             })?;
         } else {
             for doc in self.buffered_docs.drain(..) {
-                self.index_writer
+                index_writer
                     .add_document(doc.into_quickwit_doc(doc_data.clone()))
                     .context("failed to add document")?;
             }
         }
         // Buffered indexing errors propagate before the split can be packaged or uploaded.
-        let index = self.index_writer.finalize()?;
+        let index = index_writer.finalize()?;
         let index = if let Some(ram_directory) = self.ram_directory_opt {
             ram_directory.persist(&self.controlled_directory)?;
             // Persist copies files but leaves RAM intact. Return a disk-backed index so packaging
@@ -284,8 +283,7 @@ impl IndexedSplitBuilder {
     }
 
     pub fn mem_usage(&self) -> usize {
-        self.index_writer.mem_usage()
-            + self.buffered_docs_mem_usage
+        self.buffered_docs_mem_usage
             + self
                 .doc_clusterer_opt
                 .as_ref()
@@ -354,13 +352,11 @@ mod tests {
             r#"{"field_mappings":[{"name":"id","type":"u64","stored":true}]}"#,
         )?;
         let ram_directory = RamDirectory::default();
-        let mut index_writer = IndexBuilder::new()
-            .schema(mapper.schema())
-            .single_segment_index_writer(ram_directory.clone(), 15_000_000)?;
+        let index_builder = IndexBuilder::new().schema(mapper.schema());
         let mut batch = QuickwitDocBatch::default();
         batch.parse(br#"{"id":42}"#)?;
-        let (_, doc) = batch.map(&mapper).next().unwrap().1?;
-        index_writer.add_document(doc)?;
+        let (_, doc) = batch.map_pending(&mapper).into_iter().next().unwrap().1?;
+        let doc_data = batch.take_frozen_data();
         let split_scratch_directory = TempDirectory::for_test();
         let controlled_directory = ControlledDirectory::new(
             open_split_scratch_directory(split_scratch_directory.path(), Advice::Normal)?,
@@ -382,15 +378,15 @@ mod tests {
                 delete_opstamp: 0,
                 num_merge_ops: 0,
             },
-            index_writer,
+            index_builder,
             split_scratch_directory,
             controlled_directory,
             doc_clusterer_opt: None,
-            buffered_docs: Vec::new(),
+            buffered_docs: vec![doc],
             buffered_docs_mem_usage: 0,
             ram_directory_opt: Some(ram_directory.clone()),
         };
-        let split = builder.finalize(Arc::default())?;
+        let split = builder.finalize(doc_data)?;
         // A file added only after persistence must not be visible through the returned index.
         let marker = Path::new("ram-only");
         ram_directory.atomic_write(marker, b"not persisted")?;

@@ -474,13 +474,12 @@ impl DocMapper {
     pub(crate) fn map_tantivy_fields(
         &self,
         fields: QuickwitObject<'_>,
-        root_offset: u32,
         dictionary: &mut ByteDictionary,
         document_len: u64,
     ) -> Result<FieldBindings, DocParsingError> {
         let mut bindings = FieldBindings::default();
         if let Some(source) = self.source_field {
-            bindings.bind(source, root_offset, true);
+            bindings.bind(source, 0, true);
         }
         self.field_mappings.map_tantivy_fields(
             fields,

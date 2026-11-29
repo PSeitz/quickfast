@@ -33,6 +33,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 pub use dictionary::ByteDictionary;
+use dictionary::{ByteSlabs, SlabSlice};
 pub use parse::QuickwitDocBatch;
 use serde_json::Number;
 pub(crate) use tantivy_document::FieldBindings;
@@ -66,7 +67,7 @@ pub(crate) fn read_u32(bytes: &[u8]) -> u32 {
 #[derive(Debug, Default)]
 pub struct QuickwitDocData {
     pub(crate) dictionary: ByteDictionary,
-    pub(crate) nodes: Vec<u8>,
+    pub(crate) nodes: ByteSlabs,
 }
 
 impl QuickwitDocData {
@@ -78,13 +79,13 @@ impl QuickwitDocData {
 
     /// Retained heap bytes across the dictionary (including lookup table) and node buffer.
     pub fn mem_usage(&self) -> usize {
-        std::mem::size_of::<Self>() + self.dictionary.mem_usage() + self.nodes.capacity()
+        std::mem::size_of::<Self>() + self.dictionary.mem_usage() + self.nodes.mem_usage()
     }
 
-    /// Drops the dictionary's hash-table lookup index and shrinks buffers for read-only use.
+    /// Shrinks backing buffers for read-only use while keeping the key lookup table intact.
     pub fn freeze(&mut self) {
         self.dictionary.freeze();
-        self.nodes.shrink_to_fit();
+        self.nodes.freeze();
     }
 
     /// Returns `true` if no document nodes have been encoded into this buffer.
@@ -96,7 +97,7 @@ impl QuickwitDocData {
 /// A parsed and mapped document living inside a [`QuickwitDocData`], without an `Arc` handle.
 #[derive(Clone, Debug, Default)]
 pub struct MappedDoc {
-    pub(crate) root_offset: u32,
+    pub(crate) doc_slice: SlabSlice,
     pub(crate) bindings: FieldBindings,
 }
 
@@ -104,13 +105,17 @@ impl MappedDoc {
     /// Root object view backed by `data`.
     #[inline]
     pub fn as_object<'a>(&self, data: &'a QuickwitDocData) -> QuickwitObject<'a> {
-        decode_root_object(&data.nodes, self.root_offset)
+        decode_root_object(data.nodes.get(self.doc_slice))
     }
 
     /// Iterates over mapped Tantivy fields and values backed by `data`.
     #[inline]
     pub fn iter_fields_and_values<'a>(&'a self, data: &'a QuickwitDocData) -> MappedFields<'a> {
-        MappedFields::new(&data.nodes, &data.dictionary, &self.bindings)
+        MappedFields::new(
+            data.nodes.get(self.doc_slice),
+            &data.dictionary,
+            &self.bindings,
+        )
     }
 
     /// Heap capacity owned exclusively by this document's Tantivy field bindings.
@@ -122,7 +127,7 @@ impl MappedDoc {
     #[inline]
     pub fn into_quickwit_doc(self, data: Arc<QuickwitDocData>) -> QuickwitDoc {
         QuickwitDoc {
-            root_offset: self.root_offset,
+            doc_slice: self.doc_slice,
             data,
             bindings: self.bindings,
         }
@@ -133,7 +138,7 @@ impl MappedDoc {
 /// Tantivy field bindings populated during mapping.
 #[derive(Clone, Debug, Default)]
 pub struct QuickwitDoc {
-    pub(crate) root_offset: u32,
+    pub(crate) doc_slice: SlabSlice,
     pub(crate) data: Arc<QuickwitDocData>,
     pub(crate) bindings: FieldBindings,
 }
@@ -176,7 +181,7 @@ impl QuickwitDoc {
     /// The root fields.
     #[inline]
     pub fn as_object(&self) -> QuickwitObject<'_> {
-        decode_root_object(&self.data.nodes, self.root_offset)
+        decode_root_object(self.data.nodes.get(self.doc_slice))
     }
 
     /// Resolves all dictionary IDs in this document.
@@ -188,18 +193,6 @@ impl QuickwitDoc {
     /// Looks up a value by literal object keys.
     pub fn get_path(&self, path: &[String]) -> Option<QuickwitValue<'_>> {
         self.as_object().get_path(path, &self.data.dictionary)
-    }
-
-    /// Heap capacity owned exclusively by this document's Tantivy field bindings.
-    pub fn bindings_mem_usage(&self) -> usize {
-        self.bindings.mem_usage()
-    }
-
-    /// Identity and retained heap size of the batch buffer shared across documents from the same
-    /// [`QuickwitDocBatch`]. Callers retaining multiple documents can deduplicate by the returned
-    /// address so shared batch buffers are counted once.
-    pub fn batch_data_id_and_mem_usage(&self) -> (usize, usize) {
-        (Arc::as_ptr(&self.data) as usize, self.data.mem_usage())
     }
 }
 
@@ -345,15 +338,15 @@ pub(crate) fn decode_value<'a>(slice: &'a [u8], offset: u32) -> (QuickwitValue<'
 }
 
 #[inline]
-pub(crate) fn decode_root_object(nodes: &[u8], root_offset: u32) -> QuickwitObject<'_> {
-    if nodes.is_empty() {
+pub(crate) fn decode_root_object(doc_bytes: &[u8]) -> QuickwitObject<'_> {
+    if doc_bytes.is_empty() {
         return QuickwitObject {
             body: &[],
             body_offset: 0,
             len: 0,
         };
     }
-    match decode_value(&nodes[root_offset as usize..], root_offset).0 {
+    match decode_value(doc_bytes, 0).0 {
         QuickwitValue::Object(object) => object,
         _ => unreachable!("QuickwitDoc root must be an object"),
     }
@@ -427,11 +420,9 @@ impl<'a> QuickwitObject<'a> {
     }
 
     /// Looks up a literal field name in this object.
+    #[inline]
     pub fn get(self, name: &str, dictionary: &ByteDictionary) -> Option<QuickwitValue<'a>> {
-        let target = name.as_bytes();
-        self.entries()
-            .find(|&(key_id, ..)| dictionary.get_bytes(key_id) == target)
-            .map(|(_, _, _, value)| value)
+        self.get_by_id(dictionary.lookup_key_id(name)?)
     }
 
     /// Looks up a path of literal object keys. Arrays are leaves.

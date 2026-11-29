@@ -166,7 +166,7 @@ impl Document for QuickwitDoc {
 
     fn iter_fields_and_values(&self) -> Self::FieldsValuesIter<'_> {
         MappedFields {
-            nodes: &self.data.nodes,
+            nodes: self.data.nodes.get(self.doc_slice),
             dictionary: &self.data.dictionary,
             dynamic: &self.bindings.dynamic,
             bindings: self.bindings.values.iter(),

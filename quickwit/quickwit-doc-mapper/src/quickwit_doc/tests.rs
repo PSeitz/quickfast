@@ -104,7 +104,7 @@ fn batch_shares_entries_and_rolls_back_errors() -> anyhow::Result<()> {
 
     let lens: Vec<usize> = batch.docs.iter().map(|(len, _)| *len).collect();
     assert_eq!(lens, [first.len(), second.len(), 300, 3]);
-    let doc_obj = |idx: usize| decode_root_object(&batch.data.nodes, batch.docs[idx].1);
+    let doc_obj = |idx: usize| decode_root_object(batch.data.nodes.get(batch.docs[idx].1));
     let tag_id = doc_obj(0).entries().next().unwrap().0;
     let tag = QuickwitLeafValue::String(tag_id);
     assert!(matches!(doc_obj(1).get("value", &batch.data.dictionary), Some(Leaf(v)) if v == tag));

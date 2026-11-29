@@ -19,6 +19,7 @@ use serde::de::Error;
 use simd_json::value::tape::Node;
 use simd_json::{Buffers, INPUT_PADDING, StaticNode, Tape, fill_tape_padded};
 
+use super::dictionary::SlabSlice;
 use super::{
     ByteDictionary, MappedDoc, QuickwitDoc, QuickwitDocData, QuickwitObjectRef, TAG_ARRAY, TAG_F64,
     TAG_FALSE, TAG_I64, TAG_NULL, TAG_OBJECT, TAG_STRING, TAG_TRUE, TAG_U64, decode_root_object,
@@ -36,8 +37,9 @@ type PendingMappedEntry = (usize, Result<(Partition, MappedDoc), DocParsingError
 /// Parses and maps JSON documents into one flat byte buffer with a shared dictionary.
 pub struct QuickwitDocBatch {
     pub(super) data: QuickwitDocData,
-    pub(super) docs: Vec<(usize, u32)>,
+    pub(super) docs: Vec<(usize, SlabSlice)>,
     scratch: Vec<u8>,
+    node_scratch: Vec<u8>,
     simd_buffers: Buffers,
     tape: Tape<'static>,
     key_scratch: Vec<u64>,
@@ -49,6 +51,7 @@ impl Default for QuickwitDocBatch {
             data: QuickwitDocData::default(),
             docs: Vec::new(),
             scratch: Vec::new(),
+            node_scratch: Vec::new(),
             simd_buffers: Buffers::default(),
             tape: Tape(Vec::new()),
             key_scratch: Vec::new(),
@@ -83,6 +86,7 @@ impl QuickwitDocBatch {
         push_doc(
             &mut self.data,
             &mut self.docs,
+            &mut self.node_scratch,
             text.len(),
             |dictionary, out| {
                 let key = dictionary.intern_str("plain_text").map_err(Error::custom)?;
@@ -113,6 +117,7 @@ impl QuickwitDocBatch {
             push_doc(
                 &mut self.data,
                 &mut self.docs,
+                &mut self.node_scratch,
                 original_len,
                 |dictionary, out| {
                     write_tape_object(
@@ -146,19 +151,19 @@ impl QuickwitDocBatch {
     /// is called.
     pub fn map_pending(&mut self, mapper: &DocMapper) -> Vec<PendingMappedEntry> {
         let mut results = Vec::with_capacity(self.docs.len());
-        for (len, root_offset) in self.docs.drain(..) {
-            let object = decode_root_object(&self.data.nodes, root_offset);
+        for (len, doc_slice) in self.docs.drain(..) {
+            let object = decode_root_object(self.data.nodes.get(doc_slice));
             let partition = mapper.quickwit_partition(&QuickwitObjectRef {
                 object,
                 dictionary: &self.data.dictionary,
             });
             let checkpoint = self.data.dictionary.len();
             let result = mapper
-                .map_tantivy_fields(object, root_offset, &mut self.data.dictionary, len as u64)
+                .map_tantivy_fields(object, &mut self.data.dictionary, len as u64)
                 .inspect_err(|_| self.data.dictionary.truncate(checkpoint))
                 .map(|bindings| {
                     let mut doc = MappedDoc {
-                        root_offset,
+                        doc_slice,
                         bindings,
                     };
                     mapper.add_field_presence(&self.data, &mut doc);
@@ -166,8 +171,11 @@ impl QuickwitDocBatch {
                 });
             results.push((len, result));
         }
-        if self.scratch.capacity() > MAX_RETAINED_SCRATCH_CAPACITY {
+        if self.scratch.capacity() > MAX_RETAINED_SCRATCH_CAPACITY
+            || self.node_scratch.capacity() > MAX_RETAINED_SCRATCH_CAPACITY
+        {
             self.scratch = Vec::new();
+            self.node_scratch = Vec::new();
             self.simd_buffers = Buffers::default();
             self.tape = Tape(Vec::new());
             self.key_scratch = Vec::new();
@@ -202,19 +210,22 @@ impl QuickwitDocBatch {
 
 fn push_doc(
     data: &mut QuickwitDocData,
-    docs: &mut Vec<(usize, u32)>,
+    docs: &mut Vec<(usize, SlabSlice)>,
+    node_scratch: &mut Vec<u8>,
     original_len: usize,
     write_object: impl FnOnce(&mut ByteDictionary, &mut Vec<u8>) -> serde_json::Result<()>,
 ) -> serde_json::Result<()> {
     let dict_checkpoint = data.dictionary.len();
-    let nodes_checkpoint = data.nodes.len();
-    let root_offset = u32::try_from(nodes_checkpoint)
-        .map_err(|_| Error::custom("document batch exceeds 4 GiB"))?;
-    write_object(&mut data.dictionary, &mut data.nodes).inspect_err(|_| {
+    node_scratch.clear();
+    if let Err(err) = write_object(&mut data.dictionary, node_scratch) {
         data.dictionary.truncate(dict_checkpoint);
-        data.nodes.truncate(nodes_checkpoint);
+        return Err(err);
+    }
+    let doc_slice = data.nodes.append(node_scratch).map_err(|err| {
+        data.dictionary.truncate(dict_checkpoint);
+        Error::custom(err)
     })?;
-    docs.push((original_len, root_offset));
+    docs.push((original_len, doc_slice));
     Ok(())
 }
 
