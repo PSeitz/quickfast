@@ -25,11 +25,11 @@ ENV QW_COMMIT_TAGS=$QW_COMMIT_TAGS
 ENV LAMBDA_ZIP_PATH=$LAMBDA_ZIP_PATH
 
 RUN apt-get -y update \
-    && apt-get -y install ca-certificates \
+    && apt-get -y install --no-install-recommends ca-certificates \
     clang \
     cmake \
     libssl-dev \
-    llvm \
+    lld \
     protobuf-compiler \
     && rm -rf /var/lib/apt/lists/*
 
@@ -39,13 +39,18 @@ COPY --from=ui-builder /quickwit/quickwit-ui/build /quickwit/quickwit-ui/build
 
 WORKDIR /quickwit
 
-RUN rustup toolchain install
+RUN TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml) \
+    && rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/quickwit/target \
-    echo "Building workspace with feature(s) '$CARGO_FEATURES' and profile '$CARGO_PROFILE'" \
-    && RUSTFLAGS="--cfg tokio_unstable" \
+    TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml) \
+    && echo "Building workspace with feature(s) '$CARGO_FEATURES' and profile '$CARGO_PROFILE'" \
+    && RUSTUP_TOOLCHAIN="$TOOLCHAIN" \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang \
+    RUSTFLAGS="--cfg tokio_unstable -C link-arg=-fuse-ld=lld" \
     cargo build \
     -p quickwit-cli \
     --features $CARGO_FEATURES \
@@ -56,25 +61,37 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && find target/$CARGO_PROFILE -maxdepth 1 -perm /a+x -type f -exec cp {} /quickwit/bin \;
 
 
-FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS quickwit
+FROM debian:bookworm-slim@sha256:99c0b25c46d0214d5a2091092e7908907dcaecd6a962cde0ac700acee222b6f3 AS runtime-base
 
 LABEL org.opencontainers.image.title="Quickfast"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 RUN apt-get -y update \
-    && apt-get -y install ca-certificates \
+    && apt-get -y install --no-install-recommends ca-certificates \
     libssl3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /quickwit
 RUN mkdir config qwdata
-COPY --from=bin-builder /quickwit/bin/quickfast /usr/local/bin/quickfast
-COPY --from=bin-builder /quickwit/config/quickwit.yaml /quickwit/config/quickwit.yaml
 
 ENV QW_CONFIG=/quickwit/config/quickwit.yaml
 ENV QW_DATA_DIR=/quickwit/qwdata
 ENV QW_LISTEN_ADDRESS=0.0.0.0
 
+ENTRYPOINT ["quickfast"]
+
+
+FROM runtime-base AS quickwit-prebuilt
+
+COPY quickwit/bin/quickfast /usr/local/bin/quickfast
+COPY config/quickwit.yaml /quickwit/config/quickwit.yaml
+
 RUN quickfast --version
 
-ENTRYPOINT ["quickfast"]
+
+FROM runtime-base AS quickwit
+
+COPY --from=bin-builder /quickwit/bin/quickfast /usr/local/bin/quickfast
+COPY --from=bin-builder /quickwit/config/quickwit.yaml /quickwit/config/quickwit.yaml
+
+RUN quickfast --version

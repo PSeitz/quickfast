@@ -23,6 +23,44 @@ env:
   REGISTRY_IMAGE: pascalius/quickfast
 
 jobs:
+  build-ui:
+    name: Build UI
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache UI build
+        id: ui-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: quickwit/quickwit-ui/build
+          key: ui-build-${{ hashFiles('quickwit/quickwit-ui/**', '!quickwit/quickwit-ui/build/**') }}
+
+      - name: Setup Node.js
+        if: steps.ui-cache.outputs.cache-hit != 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 26
+          cache: yarn
+          cache-dependency-path: quickwit/quickwit-ui/yarn.lock
+
+      - name: Build UI
+        if: steps.ui-cache.outputs.cache-hit != 'true'
+        run: NODE_ENV=production make install build
+        working-directory: ./quickwit/quickwit-ui
+
+      - name: Upload UI build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-build
+          path: quickwit/quickwit-ui/build
+          retention-days: 1
+
   build-lambda:
     name: Build Lambda ARM64
     # Build a fresh lambda for tag-triggered releases and edge builds on main.
@@ -37,19 +75,35 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Extract asset version
+      - name: Extract asset version and Rust toolchain
+        id: meta
         run: |
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
             echo "ASSET_VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_ENV
           else
             echo "ASSET_VERSION=edge-${GITHUB_SHA::7}" >> $GITHUB_ENV
           fi
+          RUST_CHANNEL=$(sed -n 's/^channel = "\(.*\)"/\1/p' quickwit/rust-toolchain.toml)
+          echo "rust_channel=$RUST_CHANNEL" >> $GITHUB_OUTPUT
+          echo "RUSTUP_TOOLCHAIN=$RUST_CHANNEL" >> $GITHUB_ENV
 
-      - name: Install rustup
-        run: curl https://sh.rustup.rs -sSf | sh -s -- --default-toolchain none -y
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ steps.meta.outputs.rust_channel }}
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Setup Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "./quickwit -> target"
+          shared-key: "lambda-arm64-release"
+          cache-on-failure: true
 
       - name: Install cross
-        run: cargo install cross
+        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68
+        with:
+          tool: cross
 
       - name: Retrieve and export commit date, hash, and tags
         run: |
@@ -85,8 +139,8 @@ jobs:
           retention-days: 3
 
   docker:
-    needs: [build-lambda]
-    if: always() && (needs.build-lambda.result == 'success' || needs.build-lambda.result == 'skipped')
+    needs: [build-lambda, build-ui]
+    if: always() && (needs.build-lambda.result == 'success' || needs.build-lambda.result == 'skipped') && needs.build-ui.result == 'success'
     strategy:
       matrix:
         include:
@@ -106,24 +160,115 @@ jobs:
       - name: Cleanup Disk Space
         run: |
           df -h
-          sudo rm -rf /opt/hostedtoolcache/CodeQL
-          sudo rm -rf /usr/local/.ghcup
-          sudo rm -rf /usr/local/lib/android
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /usr/share/swift
-          df -h
+          if [ "$(df -BG / | awk 'NR==2 {gsub("G","",$4); print $4}')" -lt 30 ]; then
+            echo "Less than 30GiB available. Running cleanup..."
+            sudo rm -rf /opt/hostedtoolcache/CodeQL \
+              /usr/local/.ghcup \
+              /usr/local/lib/android \
+              /usr/share/dotnet \
+              /usr/share/swift
+            df -h
+          else
+            echo "30GiB or more available. Skipping cleanup."
+          fi
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Retrieve commit date, hash, tags, and Rust toolchain
+        id: build-meta
+        run: |
+          echo "QW_COMMIT_DATE=$(TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_ENV
+          echo "QW_COMMIT_HASH=$(git rev-parse HEAD)" >> $GITHUB_ENV
+          echo "QW_COMMIT_TAGS=$(git tag --points-at HEAD | tr '\n' ',')" >> $GITHUB_ENV
+          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref_type }}" == "tag" && "${GITHUB_REF#refs/tags/}" == *"jemprof"* ]]; then
+            echo "CARGO_FEATURES=release-jemalloc-profiled" >> $GITHUB_ENV
+          else
+            echo "CARGO_FEATURES=release-feature-set" >> $GITHUB_ENV
+          fi
+          RUST_CHANNEL=$(sed -n 's/^channel = "\(.*\)"/\1/p' quickwit/rust-toolchain.toml)
+          echo "rust_channel=$RUST_CHANNEL" >> $GITHUB_OUTPUT
+          echo "RUSTUP_TOOLCHAIN=$RUST_CHANNEL" >> $GITHUB_ENV
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ steps.build-meta.outputs.rust_channel }}
+
+      - name: Setup Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "./quickwit -> target"
+          shared-key: "docker-release-${{ matrix.platform_suffix }}-${{ env.CARGO_FEATURES }}"
+          cache-on-failure: true
+
+      - name: Download UI build artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui-build
+          path: quickwit/quickwit-ui/build
+
+      - name: Download Lambda artifact
+        if: needs.build-lambda.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build-lambda.outputs.artifact-name }}
+          path: quickwit/lambda-artifact
+
+      - name: Set LAMBDA_ZIP_PATH
+        if: needs.build-lambda.result == 'success'
+        run: |
+          ZIP=$(ls quickwit/lambda-artifact/*.zip | xargs basename)
+          echo "LAMBDA_ZIP_PATH=${{ github.workspace }}/quickwit/lambda-artifact/$ZIP" >> $GITHUB_ENV
+
+      - name: Build quickfast binary (Debian Bookworm)
+        run: |
+          mkdir -p "$HOME/.cargo" quickwit/target quickwit/bin
+          docker run --rm \
+            -v "${{ github.workspace }}:${{ github.workspace }}" \
+            -v "$HOME/.cargo:$HOME/.cargo" \
+            -e "HOST_UID=$(id -u)" \
+            -e "HOST_GID=$(id -g)" \
+            -e "WORKSPACE=${{ github.workspace }}" \
+            -e "CARGO_HOME=$HOME/.cargo" \
+            -e "CARGO_FEATURES=${{ env.CARGO_FEATURES }}" \
+            -e "QW_COMMIT_DATE=${{ env.QW_COMMIT_DATE }}" \
+            -e "QW_COMMIT_HASH=${{ env.QW_COMMIT_HASH }}" \
+            -e "QW_COMMIT_TAGS=${{ env.QW_COMMIT_TAGS }}" \
+            -e "LAMBDA_ZIP_PATH=${{ env.LAMBDA_ZIP_PATH }}" \
+            "rust:${{ steps.build-meta.outputs.rust_channel }}-bookworm" \
+            bash -euo pipefail -c '
+              apt-get -y update
+              apt-get -y install --no-install-recommends \
+                ca-certificates \
+                clang \
+                cmake \
+                libssl-dev \
+                lld \
+                protobuf-compiler
+              TOOLCHAIN=$(rustup default | cut -d" " -f1)
+              cd "$WORKSPACE/quickwit"
+              setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups \
+                env \
+                  HOME=/tmp \
+                  RUSTUP_TOOLCHAIN="$TOOLCHAIN" \
+                  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang \
+                  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang \
+                  RUSTFLAGS="--cfg tokio_unstable -C link-arg=-fuse-ld=lld" \
+                cargo build \
+                  -p quickwit-cli \
+                  --features "$CARGO_FEATURES" \
+                  --bin quickfast \
+                  --release
+              setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups \
+                cp target/release/quickfast bin/quickfast
+            '
 
       - name: Login to Docker Hub
         uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -138,43 +283,13 @@ jobs:
             org.opencontainers.image.title=Quickfast
             org.opencontainers.image.licenses=Apache-2.0
 
-      - name: Retrieve commit date, hash, and tags
-        run: |
-          echo "QW_COMMIT_DATE=$(TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_ENV
-          echo "QW_COMMIT_HASH=$(git rev-parse HEAD)" >> $GITHUB_ENV
-          echo "QW_COMMIT_TAGS=$(git tag --points-at HEAD | tr '\n' ',')" >> $GITHUB_ENV
-          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref_type }}" == "tag" && "${GITHUB_REF#refs/tags/}" == *"jemprof"* ]]; then
-            echo "CARGO_FEATURES=release-jemalloc-profiled" >> $GITHUB_ENV
-          else
-            echo "CARGO_FEATURES=release-feature-set" >> $GITHUB_ENV
-          fi
-
-      - name: Download Lambda artifact
-        if: needs.build-lambda.result == 'success'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ needs.build-lambda.outputs.artifact-name }}
-          # Place inside quickwit/ so the Dockerfile's "COPY quickwit /quickwit" picks it up.
-          path: quickwit/lambda-artifact
-
-      - name: Set LAMBDA_ZIP_PATH build arg
-        if: needs.build-lambda.result == 'success'
-        run: |
-          ZIP=$(ls quickwit/lambda-artifact/*.zip | xargs basename)
-          echo "LAMBDA_ZIP_PATH=/quickwit/lambda-artifact/$ZIP" >> $GITHUB_ENV
-
       - name: Build and push image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         id: build
         with:
           context: .
+          target: quickwit-prebuilt
           platforms: ${{ matrix.platform }}
-          build-args: |
-            QW_COMMIT_DATE=${{ env.QW_COMMIT_DATE }}
-            QW_COMMIT_HASH=${{ env.QW_COMMIT_HASH }}
-            QW_COMMIT_TAGS=${{ env.QW_COMMIT_TAGS }}
-            CARGO_FEATURES=${{ env.CARGO_FEATURES }}
-            LAMBDA_ZIP_PATH=${{ env.LAMBDA_ZIP_PATH }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.REGISTRY_IMAGE }},push-by-digest=true,name-canonical=true,push=true
 

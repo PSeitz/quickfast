@@ -29,7 +29,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set version
+      - name: Set version and Rust toolchain
+        id: meta
         run: |
           if [ "${{ github.ref_type }}" = "tag" ]; then
             # Extract version from tag (e.g., lambda-v0.8.0 -> v0.8.0)
@@ -39,12 +40,27 @@ jobs:
           else
             echo "ASSET_VERSION=dev-$(git rev-parse --short HEAD)" >> $GITHUB_ENV
           fi
+          RUST_CHANNEL=$(sed -n 's/^channel = "\(.*\)"/\1/p' quickwit/rust-toolchain.toml)
+          echo "rust_channel=$RUST_CHANNEL" >> $GITHUB_OUTPUT
+          echo "RUSTUP_TOOLCHAIN=$RUST_CHANNEL" >> $GITHUB_ENV
 
-      - name: Install rustup
-        run: curl https://sh.rustup.rs -sSf | sh -s -- --default-toolchain none -y
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ steps.meta.outputs.rust_channel }}
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Setup Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "./quickwit -> target"
+          shared-key: "lambda-arm64-release"
+          cache-on-failure: true
 
       - name: Install cross
-        run: cargo install cross
+        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68
+        with:
+          tool: cross
 
       - name: Retrieve and export commit date, hash, and tags
         run: |
