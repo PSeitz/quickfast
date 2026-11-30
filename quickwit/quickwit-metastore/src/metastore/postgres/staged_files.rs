@@ -25,7 +25,7 @@ use time::OffsetDateTime;
 use super::pool::TrackedPool;
 use crate::SplitState;
 use crate::metastore::staged_file::{
-    assignment_file_count, assignment_is_ready, publication_outcome,
+    assignment_file_count, assignment_is_ready, assignment_num_bytes, publication_outcome,
 };
 
 #[derive(sqlx::FromRow)]
@@ -35,6 +35,7 @@ struct PgStagedFile {
     file_id: String,
     file_uri: String,
     num_bytes: i64,
+    uncompressed_num_bytes: i64,
     create_timestamp: OffsetDateTime,
     processing_started_timestamp: Option<OffsetDateTime>,
     completed_timestamp: Option<OffsetDateTime>,
@@ -48,6 +49,7 @@ impl From<PgStagedFile> for DocumentsStagedForUpload {
             file_id: input.file_id,
             file_uri: input.file_uri,
             num_bytes: input.num_bytes as u64,
+            uncompressed_num_bytes: input.uncompressed_num_bytes as u64,
             create_timestamp: input.create_timestamp.unix_timestamp(),
             processing_started_timestamp: input
                 .processing_started_timestamp
@@ -78,14 +80,16 @@ pub(super) async fn register_file_for_indexing(
         }));
     }
     sqlx::query(
-        "INSERT INTO staged_files (index_uid, file_id, file_uri, num_bytes)
-         VALUES ($1, $2, $3, $4)
+        "INSERT INTO staged_files (index_uid, file_id, file_uri, num_bytes, \
+         uncompressed_num_bytes)
+         VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (file_id) DO NOTHING",
     )
     .bind(index_uid)
     .bind(&request.file_id)
     .bind(&request.file_uri)
     .bind(request.num_bytes as i64)
+    .bind(request.uncompressed_num_bytes as i64)
     .execute(tx.as_mut())
     .await?;
 
@@ -156,7 +160,7 @@ pub(super) async fn assign_files_for_indexing(
             .map(Into::into)
             .collect();
         staged_files.truncate(assignment_file_count(
-            staged_files.iter().map(|file| file.num_bytes),
+            staged_files.iter().map(assignment_num_bytes),
             request.max_num_bytes,
         ));
         // Only locked files contribute bytes and age. An underfilled index must not

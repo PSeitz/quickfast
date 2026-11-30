@@ -117,6 +117,7 @@ fn registration_response(request: RegisterFileForIndexing) -> RegisterFileForInd
             file_id: request.file_id,
             file_uri: request.file_uri,
             num_bytes: request.num_bytes,
+            uncompressed_num_bytes: request.uncompressed_num_bytes,
             create_timestamp: 100,
             ..Default::default()
         }),
@@ -256,6 +257,8 @@ async fn test_handoff_after_file_deadline_releases_capacity() {
                 format!("ram:///bucket/prefix/{}", file.file_id)
             );
             assert_eq!(request.num_bytes, bytes.len() as u64);
+            assert_eq!(request.uncompressed_num_bytes, file.uncompressed_num_bytes);
+            assert!(request.uncompressed_num_bytes > 0);
             Ok(registration_response(request))
         });
     let (queue, worker) = start_writer(core, storage, mock);

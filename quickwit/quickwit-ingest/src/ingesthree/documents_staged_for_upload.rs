@@ -38,6 +38,7 @@ pub struct DocumentsStagedForUpload {
     pub index_uid: IndexUid,
     pub path: PathBuf,
     pub num_bytes: u64,
+    pub uncompressed_num_bytes: u64,
     pub num_docs: u64,
 }
 
@@ -59,6 +60,7 @@ const MAX_METADATA_BYTES: usize = 16 * 1024;
 /// The outer record checksum covers this entire payload.
 pub(crate) struct CompressedBatch {
     pub(super) num_docs: u64,
+    pub(super) uncompressed_num_bytes: u64,
     pub(super) data: Vec<u8>,
 }
 
@@ -82,11 +84,12 @@ impl CompressedBatch {
         }
         ensure!(num_docs > 0, "empty document batch");
         ensure!(serialized.len() <= u32::MAX as usize, "batch size overflow");
+        let uncompressed_num_bytes = serialized.len() as u64;
         let max_len = BATCH_HEADER_LEN + zstd::zstd_safe::compress_bound(serialized.len());
         ensure!(max_len <= u32::MAX as usize, "batch size overflow");
         let mut data = vec![0u8; max_len];
         data[..8].copy_from_slice(&num_docs.to_le_bytes());
-        data[8..16].copy_from_slice(&(serialized.len() as u64).to_le_bytes());
+        data[8..16].copy_from_slice(&uncompressed_num_bytes.to_le_bytes());
         let compressed_len = STAGED_BATCH_COMPRESSOR.with(|cell| -> io::Result<usize> {
             let mut slot = cell.borrow_mut();
             let compressor = match slot.as_mut() {
@@ -96,7 +99,11 @@ impl CompressedBatch {
             compressor.compress_to_buffer(&serialized, &mut data[BATCH_HEADER_LEN..])
         })?;
         data.truncate(BATCH_HEADER_LEN + compressed_len);
-        Ok(Self { num_docs, data })
+        Ok(Self {
+            num_docs,
+            uncompressed_num_bytes,
+            data,
+        })
     }
 
     /// Conservative payload bound, including metadata and incompressible zstd
@@ -289,9 +296,11 @@ impl<R: Read + Seek> DocumentFileReader<R> {
 }
 
 // Scan V1 with fixed memory, regardless of document length or backlog size.
-fn scan_record(reader: &mut impl Read) -> io::Result<u64> {
+// Returns `(framed_bytes, payload_bytes)`.
+fn scan_record(reader: &mut impl Read) -> io::Result<(u64, u64)> {
     let len = read_length(reader)?;
-    let mut remaining = u64::from(len);
+    let payload_len = u64::from(len);
+    let mut remaining = payload_len;
     let mut hasher = crc32fast::Hasher::new();
     let mut buffer = [0u8; 8192];
     while remaining > 0 {
@@ -301,7 +310,7 @@ fn scan_record(reader: &mut impl Read) -> io::Result<u64> {
         remaining -= chunk_len as u64;
     }
     check_payload_crc(reader, hasher.finalize())?;
-    Ok(u64::from(len) + FRAME_OVERHEAD)
+    Ok((payload_len + FRAME_OVERHEAD, payload_len))
 }
 
 /// Only an incomplete final record in an open file may be truncated. Bad
@@ -318,6 +327,7 @@ pub(super) fn recover(
     let mut reader = BufReader::new(file);
     let (index_uid, compressed) = read_metadata(&mut reader)?;
     let mut valid_end = reader.stream_position()?;
+    let mut uncompressed_num_bytes = 0u64;
     let mut num_docs = 0;
     while valid_end < file_len {
         let record = if compressed {
@@ -325,14 +335,19 @@ pub(super) fn recover(
                 let batch = DecodedBatch::decode(&payload).map_err(|error| {
                     invalid_data(&format!("invalid compressed batch: {error:#}"))
                 })?;
-                Ok((record_size(payload.len()), batch.num_docs))
+                Ok((
+                    record_size(payload.len()),
+                    batch.data.len() as u64,
+                    batch.num_docs,
+                ))
             })
         } else {
-            scan_record(&mut reader).map(|num_bytes| (num_bytes, 1))
+            scan_record(&mut reader).map(|(num_bytes, payload_bytes)| (num_bytes, payload_bytes, 1))
         };
         match record {
-            Ok((num_bytes, batch_docs)) => {
+            Ok((num_bytes, batch_uncompressed_bytes, batch_docs)) => {
                 valid_end += num_bytes;
+                uncompressed_num_bytes += batch_uncompressed_bytes;
                 num_docs += batch_docs;
             }
             Err(error) if !finished && error.kind() == io::ErrorKind::UnexpectedEof => {
@@ -347,6 +362,7 @@ pub(super) fn recover(
         index_uid,
         path: path.to_path_buf(),
         num_bytes: valid_end,
+        uncompressed_num_bytes,
         num_docs,
     })
 }

@@ -22,7 +22,8 @@ use time::OffsetDateTime;
 use super::FileBackedIndex;
 use crate::file_backed::MutationOccurred;
 use crate::metastore::staged_file::{
-    assignment_file_count, assignment_is_ready, is_eligible, publication_outcome,
+    assignment_file_count, assignment_is_ready, assignment_num_bytes, is_eligible,
+    publication_outcome,
 };
 
 impl FileBackedIndex {
@@ -38,6 +39,7 @@ impl FileBackedIndex {
             file_id: request.file_id,
             file_uri: request.file_uri,
             num_bytes: request.num_bytes,
+            uncompressed_num_bytes: request.uncompressed_num_bytes,
             create_timestamp: OffsetDateTime::now_utc().unix_timestamp(),
             processing_started_timestamp: None,
             completed_timestamp: None,
@@ -81,7 +83,7 @@ impl FileBackedIndex {
             })
             .collect();
         files.truncate(assignment_file_count(
-            files.iter().map(|file| file.num_bytes),
+            files.iter().map(|file| assignment_num_bytes(file)),
             request.max_num_bytes,
         ));
         if !assignment_is_ready(files.iter().copied(), request, now) {
@@ -463,5 +465,86 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_assign_files_uses_uncompressed_bytes_and_falls_back_for_legacy_json() {
+        let storage = Arc::new(RamStorage::default());
+        let mut metastore = FileBackedMetastore::try_new(storage.clone(), None)
+            .await
+            .unwrap();
+        let index_uid = create_index(&mut metastore).await;
+
+        // Register 3 compressed files: 10 bytes on disk, 60 bytes uncompressed each.
+        // A 100-byte target should claim 2 files (120 uncompressed >= 100), not all 3.
+        let mut registered = Vec::new();
+        for _ in 0..3 {
+            let mut req = registration_request(index_uid.clone());
+            req.num_bytes = 10;
+            req.uncompressed_num_bytes = 60;
+            let file = metastore
+                .register_file_for_indexing(req)
+                .await
+                .unwrap()
+                .staged_file
+                .unwrap();
+            assert_eq!(file.num_bytes, 10);
+            assert_eq!(file.uncompressed_num_bytes, 60);
+            registered.push(file);
+        }
+
+        let assigned = metastore
+            .assign_files_for_indexing(AssignFilesForIndexing {
+                max_num_files: 10,
+                max_num_bytes: 100,
+                retry_after_secs: 60,
+                max_wait_secs: 60,
+            })
+            .await
+            .unwrap()
+            .staged_files;
+        assert_eq!(assigned.len(), 2);
+        assert_eq!(assigned[0].num_bytes, 10);
+        assert_eq!(assigned[0].uncompressed_num_bytes, 60);
+
+        // Strip `uncompressed_num_bytes` from persisted metastore.json to simulate a legacy
+        // record written before this field existed, then verify fallback to `num_bytes`.
+        drop(metastore);
+        let metastore_path = metastore_filepath(&index_uid.index_id);
+        let raw_json = storage.get_all(&metastore_path).await.unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&raw_json).unwrap();
+        let assigned_ids: std::collections::HashSet<&str> =
+            assigned.iter().map(|file| file.file_id.as_str()).collect();
+        let remaining_id = &registered
+            .iter()
+            .find(|file| !assigned_ids.contains(file.file_id.as_str()))
+            .unwrap()
+            .file_id;
+        let entry = value["staged_files"][remaining_id].as_object_mut().unwrap();
+        entry.remove("uncompressed_num_bytes");
+        entry.insert("num_bytes".to_string(), serde_json::json!(100));
+        storage
+            .put(
+                &metastore_path,
+                Box::new(serde_json::to_vec(&value).unwrap()),
+            )
+            .await
+            .unwrap();
+
+        let reopened = FileBackedMetastore::try_new(storage, None).await.unwrap();
+        let assigned_legacy = reopened
+            .assign_files_for_indexing(AssignFilesForIndexing {
+                max_num_files: 10,
+                max_num_bytes: 100,
+                retry_after_secs: 60,
+                max_wait_secs: 60,
+            })
+            .await
+            .unwrap()
+            .staged_files;
+        assert_eq!(assigned_legacy.len(), 1);
+        assert_eq!(assigned_legacy[0].file_id, *remaining_id);
+        assert_eq!(assigned_legacy[0].num_bytes, 100);
+        assert_eq!(assigned_legacy[0].uncompressed_num_bytes, 0);
     }
 }

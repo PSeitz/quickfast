@@ -53,6 +53,8 @@ The retry delay must be positive and should be configured consistently across wo
 It controls duplicate work versus recovery delay, not an exclusive publication right.
 
 Requests specify `max_num_files` (1–1000) and `max_num_bytes` (1–INT64_MAX).
+The byte target is evaluated against each file's `uncompressed_num_bytes`, falling back
+to compressed `num_bytes` when `uncompressed_num_bytes` is 0 (for legacy records).
 The byte target is soft: the prefix includes the file that reaches or crosses it,
 even if the oldest file alone exceeds it. With `max_wait_secs > 0`, a count-capped
 prefix becomes ready when its bytes reach the target or its oldest eligible file's

@@ -20,7 +20,7 @@ use quickwit_config::INGEST_V2_SOURCE_ID;
 use super::IndexingService;
 use crate::ingesthree::{S3Indexer, S3IndexerSupervisor};
 
-/// Reads the target total input bytes for one indexer batch.
+/// Reads the target total uncompressed input bytes for one indexer batch.
 fn indexer_batch_bytes() -> anyhow::Result<u64> {
     const ENV_KEY: &str = "QW_INGESTHREE_INDEXER_BATCH_SIZE";
     let num_bytes = match std::env::var(ENV_KEY) {
@@ -28,7 +28,7 @@ fn indexer_batch_bytes() -> anyhow::Result<u64> {
             .parse::<ByteSize>()
             .map_err(|error| anyhow::anyhow!("{ENV_KEY}: {error}"))?
             .as_u64(),
-        Err(std::env::VarError::NotPresent) => 100_000_000,
+        Err(std::env::VarError::NotPresent) => 1_000_000_000,
         Err(error) => return Err(error).with_context(|| format!("failed to read {ENV_KEY}")),
     };
     ensure!(
@@ -166,6 +166,7 @@ mod tests {
                     .unwrap()
                     .to_string(),
                 num_bytes: file.num_bytes,
+                uncompressed_num_bytes: file.uncompressed_num_bytes,
             })
             .await
             .unwrap();

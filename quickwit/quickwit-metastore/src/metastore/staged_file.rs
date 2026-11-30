@@ -14,6 +14,16 @@
 
 use quickwit_proto::metastore::{AssignFilesForIndexing, DocumentsStagedForUpload};
 
+/// Uncompressed bytes used for assignment batch sizing, falling back to `num_bytes`
+/// for legacy records that predate `uncompressed_num_bytes`.
+pub(super) fn assignment_num_bytes(file: &DocumentsStagedForUpload) -> u64 {
+    if file.uncompressed_num_bytes > 0 {
+        file.uncompressed_num_bytes
+    } else {
+        file.num_bytes
+    }
+}
+
 pub(super) fn is_eligible(file: &DocumentsStagedForUpload, retry_before: i64) -> bool {
     file.completed_timestamp.is_none()
         && file
@@ -55,8 +65,8 @@ pub(super) fn assignment_is_ready<'a>(
     {
         return true;
     }
-    let num_bytes = files.fold(oldest.num_bytes, |total, file| {
-        total.saturating_add(file.num_bytes)
+    let num_bytes = files.fold(assignment_num_bytes(oldest), |total, file| {
+        total.saturating_add(assignment_num_bytes(file))
     });
     num_bytes >= request.max_num_bytes
 }
@@ -122,5 +132,44 @@ mod tests {
             assignment_file_count([u64::MAX - 1, 2].into_iter(), u64::MAX),
             2
         );
+    }
+
+    #[test]
+    fn test_assignment_uses_uncompressed_bytes_with_fallback() {
+        let compressed = DocumentsStagedForUpload {
+            create_timestamp: 100,
+            num_bytes: 20,
+            uncompressed_num_bytes: 120,
+            ..Default::default()
+        };
+        let legacy = DocumentsStagedForUpload {
+            create_timestamp: 100,
+            num_bytes: 60,
+            uncompressed_num_bytes: 0,
+            ..Default::default()
+        };
+        let request = AssignFilesForIndexing {
+            max_num_files: 10,
+            max_num_bytes: 100,
+            retry_after_secs: 60,
+            max_wait_secs: 15,
+        };
+        assert_eq!(assignment_num_bytes(&compressed), 120);
+        assert_eq!(assignment_num_bytes(&legacy), 60);
+        assert!(assignment_is_ready(
+            std::iter::once(&compressed),
+            &request,
+            105
+        ));
+        assert!(!assignment_is_ready(
+            std::iter::once(&legacy),
+            &request,
+            105
+        ));
+        assert!(assignment_is_ready(
+            [&legacy, &legacy].into_iter(),
+            &request,
+            105
+        ));
     }
 }

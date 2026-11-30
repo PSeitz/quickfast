@@ -345,15 +345,18 @@ per index incarnation on each ingesting node, includes file framing, and is chec
 between batches, so a batch can exceed it. The 10-second rotation deadline and
 node-wide queue/disk budgets are unchanged. Restart intake to apply a new value.
 
-Set `QW_INGESTHREE_INDEXER_BATCH_SIZE` on indexers to control how many input bytes
-an indexing worker claims per metastore assignment (default `100MB`, or 100,000,000 bytes).
-It accepts sizes such as `1GB`, `512MiB`, or an integer byte count. Values must be positive
-and at most `INT64_MAX` bytes. Invalid or unreadable values fail worker startup before
-workers are spawned. Restart the service to apply changes. Each assignment groups at
-most 1,000 files from one index incarnation and includes the file that reaches or
-crosses the byte target. This setting is independent of file rotation and queue memory
-limits. Whole-file downloads overlap indexing with a 100 MB per-worker download admission
-target, allowing one file of overshoot. The active indexing input is separate.
+Set `QW_INGESTHREE_INDEXER_BATCH_SIZE` on indexers to control how many uncompressed input
+bytes an indexing worker claims per metastore assignment (default `1GB`, or 1,000,000,000
+bytes). It accepts sizes such as `1GB`, `512MiB`, or an integer byte count. Values must be
+positive and at most `INT64_MAX` bytes. Invalid or unreadable values fail worker startup
+before workers are spawned. Restart the service to apply changes. Each assignment groups at
+most 1,000 files from one index incarnation and includes the file that reaches or crosses
+the byte target, using `uncompressed_num_bytes` (falling back to compressed `num_bytes`
+for legacy records where `uncompressed_num_bytes` is 0). This setting is independent of
+file rotation (`QW_INGESTHREE_TARGET_UPLOAD_SIZE`, which counts stored compressed bytes)
+and queue memory limits. Whole-file downloads overlap indexing with a 100 MB per-worker
+compressed download admission target, allowing one file of overshoot. The active indexing
+input is separate.
 
 Set `QW_INGESTHREE_INDEXER_MAX_WAIT_SECS` to control how long an underfilled batch waits
 since its oldest eligible file's metastore registration (default `15` seconds). It accepts
@@ -369,12 +372,12 @@ QW_INGESTHREE_INDEXER_MAX_WAIT_SECS=15
 ```
 
 Metastores must support the added `max_wait_secs` protocol field to enforce waiting;
-older metastores ignore it. The reassignment interval is the configured indexing batch size
-divided by 3,000,000 bytes/second, rounded up, with a two-minute minimum and the protocol's
-4294967295-second maximum. This gives 120 seconds for `100MB` and 167 seconds for `500MB`.
-It uses the configured target even when
-assigned bytes overshoot it, with no additional allowance or renewal. Another worker can
-claim unfinished inputs when their processing-start age exceeds this interval.
+older metastores ignore it. The reassignment interval is the configured uncompressed indexing
+batch size divided by 3,000,000 bytes/second, rounded up, with a two-minute minimum and the
+protocol's 4294967295-second maximum. This gives 167 seconds for `500MB` and 334 seconds for
+`1GB`. It uses the configured target even when assigned bytes overshoot it, with no additional
+allowance or renewal. Another worker can claim unfinished inputs when their processing-start
+age exceeds this interval.
 
 This path supports JSON ingest sources without a source transform and Auto commits.
 Force, WaitFor, and legacy ingest requests are rejected. Acknowledgment means local

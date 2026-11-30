@@ -68,6 +68,11 @@ pub struct DocumentsStagedForUpload {
     /// Winning publication, retained with completion evidence even after output cleanup.
     #[prost(string, optional, tag = "8")]
     pub publication_id: ::core::option::Option<::prost::alloc::string::String>,
+    /// Uncompressed document payload bytes (0 for records predating this field).
+    /// Assignment batch sizing uses this value when non-zero, falling back to num_bytes.
+    #[prost(uint64, tag = "9")]
+    #[serde(default)]
+    pub uncompressed_num_bytes: u64,
 }
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -81,6 +86,10 @@ pub struct RegisterFileForIndexing {
     /// Positive size of the uploaded file, including framing, at most INT64_MAX.
     #[prost(uint64, tag = "4")]
     pub num_bytes: u64,
+    /// Uncompressed document payload bytes (0 when omitted by older ingesters, at most INT64_MAX).
+    #[prost(uint64, tag = "5")]
+    #[serde(default)]
+    pub uncompressed_num_bytes: u64,
 }
 #[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -97,8 +106,9 @@ pub struct AssignFilesForIndexing {
     /// Between 1 and 1000 files. Reaching this cap alone does not make a batch ready.
     #[prost(uint32, tag = "1")]
     pub max_num_files: u32,
-    /// Soft byte target, between 1 and INT64_MAX. Include the file that reaches or
-    /// crosses the target, even if the oldest file alone exceeds it.
+    /// Soft byte target against uncompressed_num_bytes (falling back to num_bytes when 0),
+    /// between 1 and INT64_MAX. Include the file that reaches or crosses the target, even if
+    /// the oldest file alone exceeds it.
     #[prost(uint64, tag = "2")]
     pub max_num_bytes: u64,
     /// Positive retry delay. All workers should use the same configured value.

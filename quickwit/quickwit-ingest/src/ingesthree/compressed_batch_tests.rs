@@ -203,6 +203,9 @@ fn test_v1_recovery_retains_documents_and_never_resumes_legacy_files() {
         assert_eq!(input.file_id, file_id);
         let complete = prefix == last_record.len();
         assert_eq!(input.num_docs, if complete { 4 } else { 3 });
+        let expected_uncompressed: u64 = documents.iter().map(|doc| doc.len() as u64).sum::<u64>()
+            + if complete { 4 } else { 0 };
+        assert_eq!(input.uncompressed_num_bytes, expected_uncompressed);
         assert_eq!(
             fs::read(&input.path).unwrap(),
             if complete { contents } else { original.clone() }
@@ -265,4 +268,43 @@ fn test_v1_corruption_and_finished_truncation_still_fail_recovery() {
             assert_eq!(fs::read(&path).unwrap(), &contents[..end]);
         }
     }
+}
+
+#[test]
+fn test_v2_tracks_uncompressed_num_bytes_across_append_and_recovery() {
+    let directory = tempfile::tempdir().unwrap();
+    let index_uid = IndexUid::for_test("uncompressed-tracking", 1);
+    let doc_a = vec![b'a'; 4_000];
+    let doc_b = vec![b'b'; 6_000];
+    let doc_c = vec![b'c'; 5_000];
+    let expected_uncompressed = (4 + doc_a.len() + 4 + doc_b.len() + 4 + doc_c.len()) as u64;
+
+    let mut ingester = Ingester::open(directory.path(), 1_000_000).unwrap();
+    ingester
+        .append(&index_uid, [&doc_a[..], &doc_b[..]])
+        .unwrap();
+    ingester.append(&index_uid, [&doc_c[..]]).unwrap();
+    let active_bytes = ingester.active[&index_uid].input.num_bytes;
+    let active_uncompressed = ingester.active[&index_uid].input.uncompressed_num_bytes;
+    assert_eq!(active_uncompressed, expected_uncompressed);
+    assert!(active_uncompressed > active_bytes * 5);
+
+    // Recover `.open` file without calling finish().
+    drop(ingester);
+    let recovered = Ingester::open(directory.path(), 1_000_000).unwrap();
+    let recovered_open = &recovered.finished_files()[0];
+    assert_eq!(recovered_open.num_bytes, active_bytes);
+    assert_eq!(recovered_open.uncompressed_num_bytes, expected_uncompressed);
+    assert_eq!(recovered_open.num_docs, 3);
+
+    // Recover `.finished` file on a subsequent reopen.
+    drop(recovered);
+    let reopened = Ingester::open(directory.path(), 1_000_000).unwrap();
+    let recovered_finished = &reopened.finished_files()[0];
+    assert_eq!(recovered_finished.num_bytes, active_bytes);
+    assert_eq!(
+        recovered_finished.uncompressed_num_bytes,
+        expected_uncompressed
+    );
+    assert_eq!(recovered_finished.num_docs, 3);
 }

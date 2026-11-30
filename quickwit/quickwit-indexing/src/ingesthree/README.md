@@ -20,21 +20,21 @@ With `ingest_api.enable_ingesthree` enabled, each indexer node starts
 `quickwit_common::num_cpus()` workers, controlled by `QW_NUM_CPUS`. Without that override,
 the existing CPU detection uses `KUBERNETES_LIMITS_CPU`, then the OS, then a default of 2.
 The worker count must be positive. Each worker requests up to 1,000 files from one index
-incarnation per assignment, with a default target of 100,000,000 input bytes. Set
-`QW_INGESTHREE_INDEXER_BATCH_SIZE` on indexers to override it, for example `1GB`,
+incarnation per assignment, with a default target of 1,000,000,000 uncompressed input bytes
+(1 GB). Set `QW_INGESTHREE_INDEXER_BATCH_SIZE` on indexers to override it, for example `1GB`,
 `512MiB`, or an integer byte count. Zero, invalid, unreadable, or values above `INT64_MAX`
 fail worker startup. Restart the service to apply changes. The batch includes the file
-that reaches or crosses the target, including an oversized first file. File rotation
-remains independently controlled by `QW_INGESTHREE_TARGET_UPLOAD_SIZE`.
-Both targets count stored input bytes, including compressed batch framing. Compression
-increases decoded work per assignment at the same target. Recheck throughput and retry
-intervals before increasing targets; neither target bounds decoded memory.
+that reaches or crosses the target, including an oversized first file. Assignment batch
+sizing uses each file's registered `uncompressed_num_bytes`, falling back to `num_bytes`
+for legacy records where `uncompressed_num_bytes` is 0. File rotation remains independently
+controlled by `QW_INGESTHREE_TARGET_UPLOAD_SIZE` (which counts stored compressed file bytes,
+including framing).
 
 Reassignment uses `max(120, ceil(configured batch bytes / 3,000,000))` seconds, assuming
-3 MB/s with a two-minute minimum: 120 seconds for `100MB`, 167 seconds for `500MB`.
-The result is capped at the protocol's 4294967295-second limit. The configured target
-determines this interval even when the
-assigned bytes overshoot it. There is no additional allowance or renewal while working.
+3 MB/s of uncompressed input per worker with a two-minute minimum: 167 seconds for `500MB`,
+334 seconds for `1GB`. The result is capped at the protocol's 4294967295-second limit. The
+configured target determines this interval even when the assigned bytes overshoot it. There
+is no additional allowance or renewal while working.
 
 The metastore claims a same-index batch only when its bytes reach the target or its
 oldest eligible file has waited `QW_INGESTHREE_INDEXER_MAX_WAIT_SECS` since registration

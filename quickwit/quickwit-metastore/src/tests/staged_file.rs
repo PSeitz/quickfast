@@ -39,6 +39,7 @@ pub(crate) fn registration_request(index_uid: IndexUid) -> RegisterFileForIndexi
         index_uid: Some(index_uid),
         file_id,
         num_bytes: 100,
+        uncompressed_num_bytes: 0,
     }
 }
 
@@ -127,6 +128,7 @@ pub(crate) async fn read_file(
             file_id: file.file_id.clone(),
             file_uri: file.file_uri.clone(),
             num_bytes: file.num_bytes,
+            uncompressed_num_bytes: file.uncompressed_num_bytes,
         })
         .await
         .unwrap()

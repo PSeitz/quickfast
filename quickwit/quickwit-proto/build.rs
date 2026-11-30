@@ -105,6 +105,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "DeleteQuery.end_timestamp",
             "#[serde(skip_serializing_if = \"Option::is_none\")]",
         )
+        .field_attribute(
+            "DocumentsStagedForUpload.uncompressed_num_bytes",
+            "#[serde(default)]",
+        )
+        .field_attribute(
+            "RegisterFileForIndexing.uncompressed_num_bytes",
+            "#[serde(default)]",
+        )
         .file_descriptor_set_path("src/codegen/quickwit/metastore_descriptor.bin");
 
     tonic_prost_build::configure()

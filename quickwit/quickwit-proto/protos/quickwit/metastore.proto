@@ -222,6 +222,9 @@ message DocumentsStagedForUpload {
   optional int64 completed_timestamp = 7;
   // Winning publication, retained with completion evidence even after output cleanup.
   optional string publication_id = 8;
+  // Uncompressed document payload bytes (0 for records predating this field).
+  // Assignment batch sizing uses this value when non-zero, falling back to num_bytes.
+  uint64 uncompressed_num_bytes = 9;
 }
 
 message RegisterFileForIndexing {
@@ -230,6 +233,8 @@ message RegisterFileForIndexing {
   string file_uri = 3;
   // Positive size of the uploaded file, including framing, at most INT64_MAX.
   uint64 num_bytes = 4;
+  // Uncompressed document payload bytes (0 when omitted by older ingesters, at most INT64_MAX).
+  uint64 uncompressed_num_bytes = 5;
 }
 
 message RegisterFileForIndexingResponse {
@@ -242,8 +247,9 @@ message RegisterFileForIndexingResponse {
 message AssignFilesForIndexing {
   // Between 1 and 1000 files. Reaching this cap alone does not make a batch ready.
   uint32 max_num_files = 1;
-  // Soft byte target, between 1 and INT64_MAX. Include the file that reaches or
-  // crosses the target, even if the oldest file alone exceeds it.
+  // Soft byte target against uncompressed_num_bytes (falling back to num_bytes when 0),
+  // between 1 and INT64_MAX. Include the file that reaches or crosses the target, even if
+  // the oldest file alone exceeds it.
   uint64 max_num_bytes = 2;
   // Positive retry delay. All workers should use the same configured value.
   uint32 retry_after_secs = 3;

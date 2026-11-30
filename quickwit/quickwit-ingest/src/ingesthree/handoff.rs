@@ -139,6 +139,7 @@ impl Uploader {
                 file_id: file_id.to_string(),
                 file_uri: storage.uri().join(file_id.to_string())?.into_string(),
                 num_bytes: input.num_bytes,
+                uncompressed_num_bytes: input.uncompressed_num_bytes,
             };
             let object_path = PathBuf::from(file_id.to_string());
             let payload = FilePayload::new(input.path.clone(), input.num_bytes);

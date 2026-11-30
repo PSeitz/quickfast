@@ -280,6 +280,7 @@ impl Ingester {
                         index_uid: index_uid.clone(),
                         path: open_path,
                         num_bytes: MAGIC.len() as u64 + record_size(header.len()),
+                        uncompressed_num_bytes: 0,
                         num_docs: 0,
                     },
                     finish_at,
@@ -293,6 +294,7 @@ impl Ingester {
             .expect("active file just created");
         write_record(&mut active.writer, &batch.data)?;
         active.input.num_bytes += batch_bytes;
+        active.input.uncompressed_num_bytes += batch.uncompressed_num_bytes;
         active.input.num_docs += batch.num_docs;
         // This is the acknowledgment boundary, including for small writes that
         // fit entirely inside BufWriter. flush is deliberately distinct from fsync.

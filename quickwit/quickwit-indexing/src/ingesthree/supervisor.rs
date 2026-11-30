@@ -95,7 +95,8 @@ impl Drop for S3IndexerSupervisor {
     }
 }
 
-/// Seconds before retry, assuming 3 MB/s for the configured assignment target.
+/// Seconds before retry, assuming 3 MB/s of uncompressed input for the configured assignment
+/// target.
 fn retry_after_secs(max_num_bytes: u64) -> u32 {
     // Round up, allow at least two minutes, and cap at the protocol's u32 limit.
     max_num_bytes
