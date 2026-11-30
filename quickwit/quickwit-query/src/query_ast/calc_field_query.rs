@@ -45,10 +45,10 @@ use crate::{InvalidQuery, find_field_or_hit_dynamic};
 /// In particular, `REGEXP_EXTRACT` sees only the first value of a multivalued field. A matching
 /// later value does not make the predicate match.
 ///
-/// On raw-indexed fields, including JSON subfields, segments where every matching value is indexed
-/// visit only the postings of the matching terms. Other segments fall back to checking every
-/// document's first value. Callers must warm the raw field's term dictionary and postings with the
-/// regex of [`CalcFieldQuery::try_prefilter_regex_query`].
+/// On raw-indexed fields, including JSON subfields, segments where the matching terms are exactly
+/// the matching fast-field values visit only the postings of the matching terms. Other segments
+/// fall back to checking every document's first value. Callers must warm the raw field's term
+/// dictionary and postings with the regex of [`CalcFieldQuery::try_prefilter_regex_query`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CalcFieldQuery {
     #[serde(with = "jitexpr_serde")]
@@ -89,10 +89,11 @@ impl CalcFieldQuery {
         if !field_entry.is_fast() {
             return None;
         }
-        // The fast-field scorer remains valid without indexing. Postings are safe only when raw
-        // indexing preserves the values of a raw fast field, so that every term is verbatim one
-        // of the fast-field values. The scorer checks per segment that the matching values are
-        // all indexed.
+        // The fast-field scorer remains valid without indexing. Postings are safe only when the
+        // indexing tokenizer and the fast-field normalizer satisfy the `PostingsTarget` contract:
+        // they agree on every value, except that one side consistently drops some values the
+        // other keeps. The scorer checks per segment that matching terms are exactly the matching
+        // fast-field values.
         let postings_target = match field_entry.field_type() {
             FieldType::Str(text_options) if json_path.is_empty() => is_raw_fast_and_indexed(
                 text_options.get_fast_field_tokenizer_name(),
@@ -129,8 +130,8 @@ impl CalcFieldQuery {
     }
 }
 
-/// Returns whether a field with these options indexes its string values with the raw tokenizer
-/// and stores them unnormalized in its fast field.
+/// Returns whether a field with these options uses the raw tokenizer both for indexing and for its
+/// fast field, a combination satisfying the `PostingsTarget` contract.
 fn is_raw_fast_and_indexed(
     fast_field_tokenizer_name: Option<&str>,
     indexing_options: Option<&TextFieldIndexing>,
