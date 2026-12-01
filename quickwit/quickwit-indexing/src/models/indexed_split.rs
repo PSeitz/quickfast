@@ -253,11 +253,12 @@ impl IndexedSplitBuilder {
                 split_attrs.source_id.to_string()
             );
             let histogram = histogram!(parent: DOCS_CLUSTER_GROUP_SIZE, labels: [labels]);
-            for group_size in doc_clusterer.group_sizes(doc_data.dictionary()) {
-                histogram.observe(group_size as f64);
-            }
-            doc_clusterer.drain(doc_data.dictionary(), &mut |doc| {
-                index_writer.add_document(doc.into_quickwit_doc(doc_data.clone()))
+            doc_clusterer.drain(doc_data.dictionary(), &mut |docs| {
+                histogram.observe(docs.len() as f64);
+                for doc in docs {
+                    index_writer.add_document(doc.into_quickwit_doc(doc_data.clone()))?;
+                }
+                Ok::<(), tantivy::TantivyError>(())
             })?;
         } else {
             for doc in self.buffered_docs.drain(..) {

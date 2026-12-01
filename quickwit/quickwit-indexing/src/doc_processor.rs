@@ -288,7 +288,8 @@ impl DocumentConverter {
             SourceInputFormat::PlainText => {
                 let text = std::str::from_utf8(&raw_doc)
                     .map_err(|error| DocProcessorError::JsonParsing(error.to_string()))?;
-                return Ok(self.doc_batch.push_plain_text(text)?);
+                self.doc_batch.push_plain_text(text);
+                return Ok(());
             }
             SourceInputFormat::OtlpLogsJson => Either::Left(parse_otlp_logs_json(&raw_doc)?),
             SourceInputFormat::OtlpLogsProtobuf => {
@@ -437,7 +438,7 @@ mod tests {
 
         assert_eq!(processed_docs.len(), 2);
         let doc_data = converter.take_doc_data();
-        assert!(!doc_data.is_empty());
+        assert!(doc_data.mem_usage() > 0);
         assert_eq!(processed_docs[0].num_bytes, raw_doc.len());
         assert_eq!(
             processed_docs[0].timestamp_opt,

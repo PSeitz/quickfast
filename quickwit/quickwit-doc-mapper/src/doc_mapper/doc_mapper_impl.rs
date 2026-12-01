@@ -16,7 +16,6 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::NonZeroU32;
 
 use anyhow::{Context, bail};
-use fnv::FnvHashSet;
 use quickwit_proto::types::DocMappingUid;
 use quickwit_query::create_default_quickwit_tokenizer_manager;
 use quickwit_query::query_ast::{BuildTantivyAstContext, QueryAst};
@@ -24,24 +23,22 @@ use quickwit_query::tokenizers::TokenizerManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{self, Value as JsonValue};
 use serde_json_borrow::Map as BorrowedJsonMap;
-use tantivy::TantivyDocument as Document;
 use tantivy::query::Query;
 use tantivy::schema::{Field, FieldType, INDEXED, OwnedValue as TantivyValue, STORED, Schema};
 
 use super::DocMapperBuilder;
 use super::field_mapping_entry::RAW_TOKENIZER_NAME;
-use super::field_presence::{populate_field_presence, populate_field_presence_iter};
+use super::field_presence::populate_field_presence_iter;
 use super::tantivy_val_to_json::tantivy_value_to_json;
 use crate::doc_mapper::mapping_tree::{
-    JsonValueIterator, MappingNode, MappingNodeRoot, build_field_path_from_str, build_mapping_tree,
-    map_primitive_json_to_concatenate_value,
+    MappingNode, MappingNodeRoot, build_field_path_from_str, build_mapping_tree,
 };
-use crate::doc_mapper::{FieldMappingType, JsonObject, Partition};
+use crate::doc_mapper::{FieldMappingType, Partition};
 use crate::query_builder::build_query;
 use crate::quickwit_doc::{
-    ByteDictionary, ComputedLeaf, FieldBindings, MappedDoc, QuickwitDocData, QuickwitObject,
+    ComputedLeaf, FieldBindings, MappedFields, QuickwitDocData, SlabSlice, decode_root_object,
 };
-use crate::routing_expression::{RoutingExpr, RoutingExprContext};
+use crate::routing_expression::RoutingExpr;
 use crate::{
     Cardinality, DOCUMENT_SIZE_FIELD_NAME, DYNAMIC_FIELD_NAME, DocMapping, DocParsingError,
     FIELD_PRESENCE_FIELD_NAME, Mode, ModeType, NamedField, QueryParserError, SOURCE_FIELD_NAME,
@@ -467,23 +464,23 @@ impl DocMapper {
         Ok(())
     }
 
-    pub(crate) fn quickwit_partition(&self, doc: &impl RoutingExprContext) -> Partition {
-        self.partition_key.eval_hash(doc)
-    }
-
-    pub(crate) fn map_tantivy_fields(
+    pub(crate) fn map_quickwit_doc(
         &self,
-        fields: QuickwitObject<'_>,
-        dictionary: &mut ByteDictionary,
+        doc_slice: SlabSlice,
+        paths_hash: u64,
         document_len: u64,
-    ) -> Result<FieldBindings, DocParsingError> {
+        data: &mut QuickwitDocData,
+    ) -> Result<(Partition, FieldBindings), DocParsingError> {
+        let doc_nodes = data.nodes.get(doc_slice);
+        let fields = decode_root_object(doc_nodes);
+        let partition = self.partition_key.eval_hash(&(fields, &data.dictionary));
         let mut bindings = FieldBindings::default();
         if let Some(source) = self.source_field {
             bindings.bind(source, 0, true);
         }
         self.field_mappings.map_tantivy_fields(
             fields,
-            dictionary,
+            &mut data.dictionary,
             self.mode.mode_type(),
             &mut Vec::new(),
             &mut bindings,
@@ -492,7 +489,7 @@ impl DocMapper {
             if !self.concatenate_dynamic_fields.is_empty() {
                 self.field_mappings.concatenate_dynamic(
                     fields,
-                    dictionary,
+                    &data.dictionary,
                     &self.concatenate_dynamic_fields,
                     &mut bindings,
                 );
@@ -502,126 +499,63 @@ impl DocMapper {
         if let Some(field) = self.document_size_field {
             bindings.bind_computed(field, ComputedLeaf::U64(document_len));
         }
-        bindings.sort_by_field();
-        Ok(bindings)
-    }
-
-    /// Populates field-presence hashes from the mapped document view.
-    pub(crate) fn add_field_presence(&self, data: &QuickwitDocData, mapped: &mut MappedDoc) {
         if self.index_field_presence {
             let hashes = populate_field_presence_iter(
-                mapped.iter_fields_and_values(data),
+                MappedFields::new(doc_nodes, &data.dictionary, &bindings),
                 &self.schema,
                 true,
             );
             for hash in hashes {
-                mapped
-                    .bindings
-                    .bind_computed(FIELD_PRESENCE_FIELD, ComputedLeaf::U64(hash));
+                bindings.bind_computed(FIELD_PRESENCE_FIELD, ComputedLeaf::U64(hash));
             }
-            mapped.bindings.sort_by_field();
         }
+        bindings.sort_by_field();
+        data.stored_paths.register_doc(
+            paths_hash,
+            doc_nodes,
+            &bindings,
+            &data.dictionary,
+            &self.schema,
+        );
+        Ok((partition, bindings))
     }
 
-    #[inline]
-    pub(crate) fn schema_ref(&self) -> &Schema {
-        &self.schema
-    }
-
-    /// Parses a JSON byte slice into a tantivy [`Document`].
-    pub fn doc_from_json_bytes(
-        &self,
-        json_doc: &[u8],
-    ) -> Result<(Partition, Document), DocParsingError> {
-        let json_obj: JsonObject = serde_json::from_slice(json_doc).map_err(|_| {
-            let json_doc_sample: String = std::str::from_utf8(json_doc)
-                .map(|doc_str| doc_str.chars().take(20).chain("...".chars()).collect())
-                .unwrap_or_else(|_| "document contains some invalid UTF-8 characters".to_string());
-            DocParsingError::NotJsonObject(json_doc_sample)
-        })?;
-        self.doc_from_json_obj(json_obj, json_doc.len() as u64)
-    }
-
-    /// Parses a JSON string into a tantivy [`Document`].
-    pub fn doc_from_json_str(
+    #[cfg(test)]
+    pub(crate) fn doc_from_json_str(
         &self,
         json_doc: &str,
-    ) -> Result<(Partition, Document), DocParsingError> {
-        let json_obj: JsonObject = serde_json::from_str(json_doc).map_err(|_| {
-            let json_doc_sample: String = json_doc.chars().take(20).chain("...".chars()).collect();
-            DocParsingError::NotJsonObject(json_doc_sample)
-        })?;
-        self.doc_from_json_obj(json_obj, json_doc.len() as u64)
+    ) -> Result<(Partition, tantivy::TantivyDocument), DocParsingError> {
+        let mut batch = crate::QuickwitDocBatch::default();
+        batch
+            .parse(json_doc.as_bytes())
+            .expect("test JSON input must parse as an object");
+        self.finish_test_batch(batch)
     }
 
-    /// Transforms a JSON object into a tantivy [`Document`] according to the rules
-    /// defined for the `DocMapper`.
-    pub fn doc_from_json_obj(
+    #[cfg(test)]
+    pub(crate) fn doc_from_json_obj(
         &self,
-        json_obj: JsonObject,
+        json_obj: crate::JsonObject,
         document_len: u64,
-    ) -> Result<(Partition, Document), DocParsingError> {
-        let partition: Partition = self.partition_key.eval_hash(&json_obj);
+    ) -> Result<(Partition, tantivy::TantivyDocument), DocParsingError> {
+        let mut batch = crate::QuickwitDocBatch::default();
+        batch
+            .push_serialize(&JsonValue::Object(json_obj), document_len as usize)
+            .expect("test JSON object must serialize");
+        self.finish_test_batch(batch)
+    }
 
-        let mut dynamic_json_obj = serde_json::Map::default();
-        let mut field_path = Vec::new();
-        let mut document = Document::default();
-
-        if let Some(source_field) = self.source_field {
-            document.add_object(
-                source_field,
-                json_obj
-                    .clone()
-                    .into_iter()
-                    .map(|(key, val)| (key, TantivyValue::from(val)))
-                    .collect(),
-            );
-        }
-
-        let mode = self.mode.mode_type();
-        self.field_mappings.doc_from_json(
-            json_obj,
-            mode,
-            &mut document,
-            &mut field_path,
-            &mut dynamic_json_obj,
-        )?;
-
-        if let Some(dynamic_field) = self.dynamic_field
-            && !dynamic_json_obj.is_empty()
-        {
-            if !self.concatenate_dynamic_fields.is_empty() {
-                let json_obj_values =
-                    JsonValueIterator::new(serde_json::Value::Object(dynamic_json_obj.clone()))
-                        .flat_map(map_primitive_json_to_concatenate_value);
-
-                for value in json_obj_values {
-                    for concatenate_dynamic_field in self.concatenate_dynamic_fields.iter() {
-                        document.add_field_value(*concatenate_dynamic_field, &value);
-                    }
-                }
-            }
-            document.add_object(
-                dynamic_field,
-                dynamic_json_obj
-                    .into_iter()
-                    .map(|(key, val)| (key, TantivyValue::from(val)))
-                    .collect(),
-            );
-        }
-
-        if let Some(document_size_field) = self.document_size_field {
-            document.add_u64(document_size_field, document_len);
-        }
-
-        if self.index_field_presence {
-            let field_presence_hashes: FnvHashSet<u64> =
-                populate_field_presence(&document, &self.schema, true);
-            for field_presence_hash in field_presence_hashes {
-                document.add_field_value(FIELD_PRESENCE_FIELD, &field_presence_hash);
-            }
-        }
-        Ok((partition, document))
+    #[cfg(test)]
+    fn finish_test_batch(
+        &self,
+        mut batch: crate::QuickwitDocBatch,
+    ) -> Result<(Partition, tantivy::TantivyDocument), DocParsingError> {
+        let (partition, mapped) = batch.map_pending(self).pop().unwrap().1?;
+        let quickwit_doc = mapped.into_quickwit_doc(batch.take_data());
+        Ok((
+            partition,
+            tantivy::Document::into_tantivy_document(quickwit_doc),
+        ))
     }
 
     /// Converts a tantivy named Document to the json format.

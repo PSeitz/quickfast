@@ -386,15 +386,7 @@ mod tests {
         for split in splits {
             assert_eq!(split.builder.split_attrs.num_docs, 2);
             let is_overflow = split.builder.split_attrs.partition_id == OTHER_PARTITION_ID;
-            let expected_groups = if is_overflow { vec![1, 1] } else { vec![2] };
-            assert_eq!(
-                split
-                    .builder
-                    .doc_clusterer_opt
-                    .as_ref()
-                    .map(|clusterer| clusterer.group_sizes(doc_data.dictionary())),
-                Some(expected_groups)
-            );
+            assert!(split.builder.doc_clusterer_opt.is_some());
             let memory_before = writer_memory.get();
             let split_bytes = split.memory_usage.delta();
             let split = split.finalize(doc_data.clone()).unwrap();

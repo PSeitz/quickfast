@@ -14,7 +14,7 @@
 
 use binggan::plugins::*;
 use binggan::{BenchRunner, INSTRUMENTED_SYSTEM, PeakMemAlloc, black_box};
-use quickwit_doc_mapper::DocMapper;
+use quickwit_doc_mapper::{DocMapper, QuickwitDocBatch};
 use tantivy::TantivyDocument;
 
 const SIMPLE_JSON_TEST_DATA: &str = include_str!("data/simple-parse-bench.json");
@@ -97,15 +97,19 @@ fn run_bench() {
         group.set_name(input_name);
         group.set_input_size(*size);
         group.register_with_input("doc_mapper", data, |lines| {
+            let mut batch = QuickwitDocBatch::default();
             for line in lines {
-                black_box(doc_mapper.doc_from_json_str(line).unwrap());
+                batch.parse(line.as_bytes()).unwrap();
             }
+            black_box(batch.map_pending(doc_mapper));
         });
 
         group.register_with_input("doc_mapper_dynamic", data, |lines| {
+            let mut batch = QuickwitDocBatch::default();
             for line in lines {
-                black_box(dynamic_doc_mapper.doc_from_json_str(line).unwrap());
+                batch.parse(line.as_bytes()).unwrap();
             }
+            black_box(batch.map_pending(&dynamic_doc_mapper));
         });
 
         group.register_with_input("tantivy parse json", data, |lines| {

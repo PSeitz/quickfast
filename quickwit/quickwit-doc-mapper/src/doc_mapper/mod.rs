@@ -250,36 +250,6 @@ mod tests {
         }"#;
 
     #[test]
-    fn test_doc_from_json_bytes() {
-        let doc_mapper = DocMapperBuilder::default().try_build().unwrap();
-        let json_doc = br#"{"title": "hello", "body": "world"}"#;
-        doc_mapper.doc_from_json_bytes(json_doc).unwrap();
-
-        let DocParsingError::NotJsonObject(json_doc_sample) = doc_mapper
-            .doc_from_json_bytes(br#"Not a JSON object"#)
-            .unwrap_err()
-        else {
-            panic!("Expected `DocParsingError::NotJsonObject` error");
-        };
-        assert_eq!(json_doc_sample, "Not a JSON object...");
-    }
-
-    #[test]
-    fn test_doc_from_json_str() {
-        let doc_mapper = DocMapperBuilder::default().try_build().unwrap();
-        let json_doc = r#"{"title": "hello", "body": "world"}"#;
-        doc_mapper.doc_from_json_str(json_doc).unwrap();
-
-        let DocParsingError::NotJsonObject(json_doc_sample) = doc_mapper
-            .doc_from_json_str(r#"Not a JSON object"#)
-            .unwrap_err()
-        else {
-            panic!("Expected `DocParsingError::NotJsonObject` error");
-        };
-        assert_eq!(json_doc_sample, "Not a JSON object...");
-    }
-
-    #[test]
     fn test_deserialize_doc_mapper() -> anyhow::Result<()> {
         let deserialized_default_doc_mapper =
             serde_json::from_str::<Box<DocMapper>>(JSON_DEFAULT_DOC_MAPPER)?;

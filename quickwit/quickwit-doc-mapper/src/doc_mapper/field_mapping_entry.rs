@@ -22,10 +22,7 @@ use quickwit_common::true_fn;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use tantivy::schema::{
-    IndexRecordOption, JsonObjectOptions, OwnedValue as TantivyValue, TextFieldIndexing,
-    TextOptions, Type,
-};
+use tantivy::schema::{IndexRecordOption, JsonObjectOptions, TextFieldIndexing, TextOptions, Type};
 
 use super::FieldMappingType;
 use super::date_time_type::QuickwitDateTimeOptions;
@@ -215,20 +212,6 @@ impl BinaryFormat {
             })?,
         };
         Ok(payload)
-    }
-
-    /// Parses the `serde_json::Value` into `tantivy::schema::Value`.
-    pub fn parse_json(&self, json_val: &JsonValue) -> Result<TantivyValue, String> {
-        let byte_str = if let JsonValue::String(byte_str) = json_val {
-            byte_str
-        } else {
-            return Err(format!(
-                "expected {} string, got `{json_val}`",
-                self.as_str()
-            ));
-        };
-        let payload = self.parse_str(byte_str)?;
-        Ok(TantivyValue::Bytes(payload))
     }
 }
 

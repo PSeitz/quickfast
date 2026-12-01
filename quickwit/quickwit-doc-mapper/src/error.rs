@@ -32,9 +32,6 @@ pub enum QueryParserError {
 /// a document from JSON.
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum DocParsingError {
-    /// The provided string is not a syntactically valid JSON object.
-    #[error("the provided string is not a syntactically valid JSON object: {0}")]
-    NotJsonObject(String),
     /// One of the value could not be parsed.
     #[error("the field `{0}` could not be parsed: {1}")]
     ValueError(String, String),

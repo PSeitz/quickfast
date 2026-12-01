@@ -31,11 +31,13 @@ mod tantivy_document;
 #[cfg(test)]
 mod tests;
 
+use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 pub use dictionary::ByteDictionary;
-use dictionary::{ByteSlabs, SlabSlice};
+use dictionary::ByteSlabs;
+pub(crate) use dictionary::SlabSlice;
 pub use parse::QuickwitDocBatch;
 use serde_json::Number;
 use stored_paths::StoredPathTable;
@@ -54,8 +56,8 @@ pub(crate) const TAG_STRING: u8 = 6;
 pub(crate) const TAG_ARRAY: u8 = 7;
 pub(crate) const TAG_OBJECT: u8 = 8;
 pub(crate) const TAG_INLINE_STRING: u8 = 9;
-pub(crate) const INLINE_LONG_LEN_TAG: u8 = 0x80;
 
+const LONG_LEN_TAG: u8 = 0x80;
 const CONTAINER_HEADER_LEN: usize = 9;
 
 #[inline]
@@ -66,6 +68,33 @@ fn read_bytes<const N: usize>(bytes: &[u8]) -> [u8; N] {
 #[inline]
 pub(crate) fn read_u32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(read_bytes(bytes))
+}
+
+#[inline]
+pub(crate) fn len_prefix_size(len: usize) -> usize {
+    if len < LONG_LEN_TAG as usize { 1 } else { 5 }
+}
+
+#[inline]
+pub(crate) fn write_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    if bytes.len() < LONG_LEN_TAG as usize {
+        out.push(bytes.len() as u8);
+    } else {
+        out.push(LONG_LEN_TAG);
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    }
+    out.extend_from_slice(bytes);
+}
+
+#[inline]
+pub(crate) fn read_len_prefixed(bytes: &[u8]) -> (&[u8], usize) {
+    let first = bytes[0];
+    let (start, len) = if first < LONG_LEN_TAG {
+        (1, first as usize)
+    } else {
+        (5, read_u32(&bytes[1..]) as usize)
+    };
+    (&bytes[start..start + len], start + len)
 }
 
 /// Shared dictionary and flat encoded node buffer for documents parsed in one indexing window.
@@ -89,11 +118,6 @@ impl QuickwitDocData {
             + self.dictionary.mem_usage()
             + self.nodes.mem_usage()
             + self.stored_paths.mem_usage()
-    }
-
-    /// Returns `true` if no document nodes have been encoded into this buffer.
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
     }
 }
 
@@ -165,7 +189,7 @@ pub enum QuickwitValue<'a> {
     Object(QuickwitObject<'a>),
 }
 
-/// A scalar stored inline or by ID in the document's byte dictionary.
+/// A JSON scalar stored inline or by ID in the document's byte dictionary.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum QuickwitLeafValue<'a> {
     /// A JSON null.
@@ -182,12 +206,6 @@ pub enum QuickwitLeafValue<'a> {
     String(u32),
     /// Non-interned UTF-8 text stored inline in the document's node buffer.
     InlineString(&'a str),
-    /// Decoded binary data in the batch dictionary.
-    Bytes(u32),
-    /// A parsed timestamp.
-    DateTime(tantivy::DateTime),
-    /// Dictionary ID of 16 network-order octets (IPv4 uses IPv4-mapped IPv6).
-    IpAddr(u32),
 }
 
 impl<'a> QuickwitLeafValue<'a> {
@@ -202,125 +220,62 @@ impl<'a> QuickwitLeafValue<'a> {
     }
 }
 
-impl QuickwitDoc {
-    /// The root fields.
-    #[inline]
-    pub fn as_object(&self) -> QuickwitObject<'_> {
-        decode_root_object(self.data.nodes.get(self.doc_slice))
-    }
-
-    /// Resolves all dictionary IDs in this document.
-    #[inline]
-    pub fn dictionary(&self) -> &ByteDictionary {
-        &self.data.dictionary
-    }
-
-    /// Looks up a value by literal object keys.
-    pub fn get_path(&self, path: &[String]) -> Option<QuickwitValue<'_>> {
-        self.as_object().get_path(path, &self.data.dictionary)
-    }
-}
-
-impl QuickwitValue<'_> {
-    /// Hashes the input type, sizes, and contents without constructing a JSON tree. Routing and
-    /// clustering use the same type tags but encode lengths and JSON numbers differently.
-    pub fn hash_json<H: Hasher>(
-        &self,
-        dictionary: &ByteDictionary,
-        hasher: &mut H,
-        write_len: impl Fn(&mut H, usize) + Copy,
-        write_number: impl Fn(&mut H, &Number) + Copy,
-    ) {
-        let mut number = |value: Number| {
-            hasher.write_u8(2);
-            write_number(hasher, &value);
-        };
-        match *self {
-            Self::Leaf(QuickwitLeafValue::Null) => hasher.write_u8(0),
-            Self::Leaf(QuickwitLeafValue::Bool(value)) => {
-                hasher.write_u8(1);
-                value.hash(hasher);
+fn hash_json<H: Hasher>(value: QuickwitValue<'_>, dictionary: &ByteDictionary, hasher: &mut H) {
+    let mut hash_number = |value: Number| {
+        hasher.write_u8(2);
+        value.hash(hasher);
+    };
+    match value {
+        QuickwitValue::Leaf(QuickwitLeafValue::Null) => hasher.write_u8(0),
+        QuickwitValue::Leaf(QuickwitLeafValue::Bool(value)) => {
+            hasher.write_u8(1);
+            value.hash(hasher);
+        }
+        QuickwitValue::Leaf(QuickwitLeafValue::I64(value)) => hash_number(Number::from(value)),
+        QuickwitValue::Leaf(QuickwitLeafValue::U64(value)) => hash_number(Number::from(value)),
+        QuickwitValue::Leaf(QuickwitLeafValue::F64(value)) => {
+            hash_number(Number::from_f64(value).expect("JSON f64 must be finite"));
+        }
+        QuickwitValue::Leaf(
+            leaf @ (QuickwitLeafValue::String(_) | QuickwitLeafValue::InlineString(_)),
+        ) => {
+            let bytes = leaf.as_str(dictionary).unwrap().as_bytes();
+            hasher.write_u8(3);
+            hasher.write_u64(bytes.len() as u64);
+            hasher.write(bytes);
+        }
+        QuickwitValue::Array(values) => {
+            hasher.write_u8(4);
+            hasher.write_u64(values.len() as u64);
+            for value in values.iter() {
+                hash_json(value, dictionary, hasher);
             }
-            Self::Leaf(QuickwitLeafValue::I64(value)) => number(Number::from(value)),
-            Self::Leaf(QuickwitLeafValue::U64(value)) => number(Number::from(value)),
-            Self::Leaf(QuickwitLeafValue::F64(value)) => {
-                if let Some(value) = Number::from_f64(value) {
-                    number(value);
-                } else {
-                    hasher.write_u8(9);
-                    hasher.write_u64(value.to_bits());
-                }
+        }
+        QuickwitValue::Object(object) => {
+            hasher.write_u8(5);
+            hasher.write_u64(object.len() as u64);
+            let mut entries: Vec<(&[u8], QuickwitValue<'_>)> = object
+                .iter_ids()
+                .map(|(id, value)| (dictionary.get_bytes(id), value))
+                .collect();
+            entries.sort_unstable_by_key(|(key, _)| *key);
+            for (key, value) in entries {
+                hasher.write_u64(key.len() as u64);
+                hasher.write(key);
+                hash_json(value, dictionary, hasher);
             }
-            Self::Leaf(QuickwitLeafValue::String(id)) => {
-                let bytes = dictionary.get_bytes(id);
-                hasher.write_u8(3);
-                write_len(hasher, bytes.len());
-                hasher.write(bytes);
-            }
-            Self::Leaf(QuickwitLeafValue::InlineString(text)) => {
-                let bytes = text.as_bytes();
-                hasher.write_u8(3);
-                write_len(hasher, bytes.len());
-                hasher.write(bytes);
-            }
-            Self::Array(values) => {
-                hasher.write_u8(4);
-                write_len(hasher, values.len());
-                for value in values.iter() {
-                    value.hash_json(dictionary, hasher, write_len, write_number);
-                }
-            }
-            Self::Object(object) => {
-                hasher.write_u8(5);
-                write_len(hasher, object.len());
-                let mut entries: Vec<(&[u8], QuickwitValue<'_>)> = object
-                    .entries()
-                    .map(|(id, _, _, value)| (dictionary.get_bytes(id), value))
-                    .collect();
-                entries.sort_unstable_by_key(|(key, _)| *key);
-                for (key, value) in entries {
-                    write_len(hasher, key.len());
-                    hasher.write(key);
-                    value.hash_json(dictionary, hasher, write_len, write_number);
-                }
-            }
-            Self::Leaf(
-                QuickwitLeafValue::Bytes(_)
-                | QuickwitLeafValue::DateTime(_)
-                | QuickwitLeafValue::IpAddr(_),
-            ) => unreachable!("parsed documents only contain JSON values"),
         }
     }
 }
 
-pub(crate) struct QuickwitObjectRef<'a> {
-    pub(crate) object: QuickwitObject<'a>,
-    pub(crate) dictionary: &'a ByteDictionary,
-}
-
-impl RoutingExprContext for QuickwitObjectRef<'_> {
+impl RoutingExprContext for (QuickwitObject<'_>, &ByteDictionary) {
     fn hash_attribute<H: Hasher>(&self, path: &[String], hasher: &mut H) {
-        let Some(value) = self.object.get_path(path, self.dictionary) else {
+        let Some(value) = self.0.get_path(path, self.1) else {
             hasher.write_u8(0);
             return;
         };
         hasher.write_u8(1);
-        value.hash_json(
-            self.dictionary,
-            hasher,
-            |hasher, len| hasher.write_u64(len as u64),
-            |hasher, number| number.hash(hasher),
-        );
-    }
-}
-
-impl RoutingExprContext for QuickwitDoc {
-    fn hash_attribute<H: Hasher>(&self, path: &[String], hasher: &mut H) {
-        QuickwitObjectRef {
-            object: self.as_object(),
-            dictionary: self.dictionary(),
-        }
-        .hash_attribute(path, hasher);
+        hash_json(value, self.1, hasher);
     }
 }
 
@@ -345,17 +300,11 @@ pub(crate) fn decode_value<'a>(slice: &'a [u8], offset: u32) -> (QuickwitValue<'
         ),
         TAG_STRING => (QuickwitValue::Leaf(Leaf::String(read_u32(&slice[1..]))), 5),
         TAG_INLINE_STRING => {
-            let first = slice[1];
-            let (start, len) = if first < INLINE_LONG_LEN_TAG {
-                (2usize, first as usize)
-            } else {
-                (6usize, read_u32(&slice[2..]) as usize)
-            };
-            let bytes = &slice[start..start + len];
+            let (bytes, consumed) = read_len_prefixed(&slice[1..]);
             debug_assert!(std::str::from_utf8(bytes).is_ok());
             // SAFETY: inline strings are only written from valid `&str` inputs.
             let text = unsafe { std::str::from_utf8_unchecked(bytes) };
-            (QuickwitValue::Leaf(Leaf::InlineString(text)), start + len)
+            (QuickwitValue::Leaf(Leaf::InlineString(text)), 1 + consumed)
         }
         TAG_ARRAY | TAG_OBJECT => {
             let len = read_u32(&slice[1..]);
@@ -396,25 +345,6 @@ pub(crate) fn decode_root_object(doc_bytes: &[u8]) -> QuickwitObject<'_> {
     }
 }
 
-#[inline]
-fn encoded_value_len(slice: &[u8]) -> usize {
-    match slice[0] {
-        TAG_NULL | TAG_FALSE | TAG_TRUE => 1,
-        TAG_I64 | TAG_U64 | TAG_F64 => 9,
-        TAG_STRING => 5,
-        TAG_INLINE_STRING => {
-            let first = slice[1];
-            if first < INLINE_LONG_LEN_TAG {
-                2 + first as usize
-            } else {
-                6 + read_u32(&slice[2..]) as usize
-            }
-        }
-        TAG_ARRAY | TAG_OBJECT => CONTAINER_HEADER_LEN + read_u32(&slice[5..]) as usize,
-        tag => unreachable!("invalid QuickwitDoc value tag: {tag}"),
-    }
-}
-
 /// Borrowed view of an encoded object whose fields are stored in `key_id` order.
 #[derive(Clone, Copy, Debug)]
 pub struct QuickwitObject<'a> {
@@ -448,20 +378,13 @@ impl<'a> QuickwitObject<'a> {
     /// Looks up a field by its interned dictionary `key_id`.
     /// Entries are stored in ascending `key_id` order, so lookup stops early once passed.
     #[inline]
-    pub fn get_by_id(self, target_key_id: u32) -> Option<QuickwitValue<'a>> {
-        let mut body = self.body;
-        let mut offset = self.body_offset;
-        while !body.is_empty() {
-            let key_id = read_u32(body);
-            if key_id == target_key_id {
-                return Some(decode_value(&body[4..], offset + 4).0);
+    pub fn get_by_id(mut self, target_key_id: u32) -> Option<QuickwitValue<'a>> {
+        while let Some((key_id, _, _, value)) = self.next_entry() {
+            match key_id.cmp(&target_key_id) {
+                Ordering::Equal => return Some(value),
+                Ordering::Greater => return None,
+                Ordering::Less => {}
             }
-            if key_id > target_key_id {
-                return None;
-            }
-            let step = 4 + encoded_value_len(&body[4..]);
-            body = &body[step..];
-            offset += step as u32;
         }
         None
     }

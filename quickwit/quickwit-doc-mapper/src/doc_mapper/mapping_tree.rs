@@ -23,10 +23,9 @@ use anyhow::bail;
 use itertools::Itertools;
 use serde_json::Value as JsonValue;
 use serde_json_borrow::{Map as BorrowedJsonMap, Value as BorrowedJsonValue};
-use tantivy::TantivyDocument as Document;
 use tantivy::schema::{
-    BytesOptions, DateOptions, Field, IntoIpv6Addr, IpAddrOptions, JsonObjectOptions,
-    NumericOptions, OwnedValue as TantivyValue, SchemaBuilder, TextOptions,
+    BytesOptions, DateOptions, Field, IpAddrOptions, JsonObjectOptions, NumericOptions,
+    OwnedValue as TantivyValue, SchemaBuilder, TextOptions,
 };
 
 use super::date_time_type::QuickwitDateTimeOptions;
@@ -37,7 +36,7 @@ use crate::doc_mapper::field_mapping_entry::{
     QuickwitTextOptions,
 };
 use crate::doc_mapper::{FieldMappingType, QuickwitJsonOptions};
-use crate::{Cardinality, DocParsingError, FieldMappingEntry, ModeType};
+use crate::{Cardinality, DocParsingError, FieldMappingEntry};
 
 #[derive(Clone, Debug)]
 pub enum LeafType {
@@ -51,116 +50,6 @@ pub enum LeafType {
     Json(QuickwitJsonOptions),
     Text(QuickwitTextOptions),
     TieBreaker,
-}
-
-enum MapOrArrayIter {
-    Array(std::vec::IntoIter<JsonValue>),
-    Map(serde_json::map::IntoIter),
-    Value(JsonValue),
-}
-
-impl Iterator for MapOrArrayIter {
-    type Item = JsonValue;
-
-    fn next(&mut self) -> Option<JsonValue> {
-        match self {
-            MapOrArrayIter::Array(iter) => iter.next(),
-            MapOrArrayIter::Map(iter) => iter.next().map(|(_, val)| val),
-            MapOrArrayIter::Value(val) => {
-                if val.is_null() {
-                    None
-                } else {
-                    Some(std::mem::take(val))
-                }
-            }
-        }
-    }
-}
-
-/// Iterate over all primitive values inside the provided JsonValue, ignoring Nulls, and opening
-/// arrays and objects.
-pub(crate) struct JsonValueIterator {
-    currently_itered: Vec<MapOrArrayIter>,
-}
-
-impl JsonValueIterator {
-    pub fn new(source: JsonValue) -> JsonValueIterator {
-        let base_value = match source {
-            JsonValue::Array(array) => MapOrArrayIter::Array(array.into_iter()),
-            JsonValue::Object(map) => MapOrArrayIter::Map(map.into_iter()),
-            other => MapOrArrayIter::Value(other),
-        };
-        JsonValueIterator {
-            currently_itered: vec![base_value],
-        }
-    }
-}
-
-impl Iterator for JsonValueIterator {
-    type Item = JsonValue;
-
-    fn next(&mut self) -> Option<JsonValue> {
-        loop {
-            let currently_itered = self.currently_itered.last_mut()?;
-            match currently_itered.next() {
-                Some(JsonValue::Array(array)) => self
-                    .currently_itered
-                    .push(MapOrArrayIter::Array(array.into_iter())),
-                Some(JsonValue::Object(map)) => self
-                    .currently_itered
-                    .push(MapOrArrayIter::Map(map.into_iter())),
-                Some(JsonValue::Null) => continue,
-                Some(other) => return Some(other),
-                None => {
-                    self.currently_itered.pop();
-                    continue;
-                }
-            }
-        }
-    }
-}
-
-enum OneOrIter<T, I: Iterator<Item = T>> {
-    One(Option<T>),
-    Iter(I),
-}
-
-impl<T, I: Iterator<Item = T>> OneOrIter<T, I> {
-    pub fn one(item: T) -> Self {
-        OneOrIter::One(Some(item))
-    }
-}
-
-impl<T, I: Iterator<Item = T>> Iterator for OneOrIter<T, I> {
-    type Item = T;
-
-    fn next(&mut self) -> Option<T> {
-        match self {
-            OneOrIter::Iter(iter) => iter.next(),
-            OneOrIter::One(item) => std::mem::take(item),
-        }
-    }
-}
-
-/// Similar to the native `From<JsonValue> for TantivyValue` implementation, with a
-/// subtle difference: no automatic parsing to DateTime is performed when the string
-/// is a valid RFC3339 date. This enables some level of range querying through prefix
-/// queries despite concatenate fields not supporting fast fields.
-pub(crate) fn map_primitive_json_to_concatenate_value(value: JsonValue) -> Option<TantivyValue> {
-    match value {
-        JsonValue::Array(_) | JsonValue::Object(_) | JsonValue::Null => None,
-        JsonValue::String(text) => Some(TantivyValue::Str(text)),
-        JsonValue::Bool(val) => Some((val).into()),
-        JsonValue::Number(number) => {
-            if let Some(val) = i64::from_json_number(&number) {
-                Some((val).into())
-            } else if let Some(val) = u64::from_json_number(&number) {
-                Some((val).into())
-            } else {
-                f64::from_json_number(&number).map(|val| (val).into())
-            }
-        }
-    }
 }
 
 impl LeafType {
@@ -219,107 +108,6 @@ impl LeafType {
                 }
             }
             LeafType::TieBreaker => Ok(()),
-        }
-    }
-
-    fn value_from_json(&self, json_val: JsonValue) -> Result<TantivyValue, String> {
-        match self {
-            LeafType::Text(_) => {
-                if let JsonValue::String(text) = json_val {
-                    Ok(TantivyValue::Str(text))
-                } else {
-                    Err(format!("expected string, got `{json_val}`"))
-                }
-            }
-            LeafType::I64(numeric_options) => i64::from_json(json_val, numeric_options.coerce),
-            LeafType::U64(numeric_options) => u64::from_json(json_val, numeric_options.coerce),
-            LeafType::F64(numeric_options) => f64::from_json(json_val, numeric_options.coerce),
-            LeafType::Bool(_) => {
-                if let JsonValue::Bool(val) = json_val {
-                    Ok(TantivyValue::Bool(val))
-                } else {
-                    Err(format!("expected boolean, got `{json_val}`"))
-                }
-            }
-            LeafType::IpAddr(_) => {
-                if let JsonValue::String(ip_address) = json_val {
-                    let ipv6_value = IpAddr::from_str(ip_address.as_str())
-                        .map_err(|err| format!("failed to parse IP address `{ip_address}`: {err}"))?
-                        .into_ipv6_addr();
-                    Ok(TantivyValue::IpAddr(ipv6_value))
-                } else {
-                    Err(format!("expected string, got `{json_val}`"))
-                }
-            }
-            LeafType::DateTime(date_time_options) => date_time_options.parse_json(&json_val),
-            LeafType::Bytes(binary_options) => binary_options.input_format.parse_json(&json_val),
-            LeafType::Json(_) => {
-                if let JsonValue::Object(json_obj) = json_val {
-                    Ok(TantivyValue::Object(
-                        json_obj
-                            .into_iter()
-                            .map(|(key, val)| (key, val.into()))
-                            .collect(),
-                    ))
-                } else {
-                    Err(format!("expected object, got `{json_val}`"))
-                }
-            }
-            LeafType::TieBreaker => {
-                Err("tie_breaker values are generated during segment serialization".to_string())
-            }
-        }
-    }
-
-    fn concatenate_values_from_json(
-        &self,
-        json_val: JsonValue,
-    ) -> Result<impl Iterator<Item = TantivyValue>, String> {
-        match self {
-            LeafType::Text(_) => {
-                if let JsonValue::String(text) = json_val {
-                    Ok(OneOrIter::one(TantivyValue::Str(text)))
-                } else {
-                    Err(format!("expected string, got `{json_val}`"))
-                }
-            }
-            LeafType::I64(numeric_options) => {
-                let val = i64::from_json_to_self(&json_val, numeric_options.coerce)?;
-                Ok(OneOrIter::one((val).into()))
-            }
-            LeafType::U64(numeric_options) => {
-                let val = u64::from_json_to_self(&json_val, numeric_options.coerce)?;
-                Ok(OneOrIter::one((val).into()))
-            }
-            LeafType::F64(numeric_options) => {
-                let val = f64::from_json_to_self(&json_val, numeric_options.coerce)?;
-                Ok(OneOrIter::one((val).into()))
-            }
-            LeafType::Bool(_) => {
-                if let JsonValue::Bool(val) = json_val {
-                    Ok(OneOrIter::one((val).into()))
-                } else {
-                    Err(format!("expected boolean, got `{json_val}`"))
-                }
-            }
-            LeafType::IpAddr(_) => Err("unsupported concat type: IpAddr".to_string()),
-            LeafType::DateTime(_date_time_options) => {
-                Err("unsupported concat type: DateTime".to_string())
-            }
-            LeafType::Bytes(_binary_options) => Err("unsupported concat type: Bytes".to_string()),
-            LeafType::Json(_) => {
-                if let JsonValue::Object(json_obj) = json_val {
-                    Ok(OneOrIter::Iter(
-                        json_obj
-                            .into_iter()
-                            .flat_map(|(_key, val)| JsonValueIterator::new(val))
-                            .flat_map(map_primitive_json_to_concatenate_value),
-                    ))
-                } else {
-                    Err(format!("expected object, got `{json_val}`"))
-                }
-            }
-            LeafType::TieBreaker => Err("unsupported concat type: TieBreaker".to_string()),
         }
     }
 
@@ -383,72 +171,6 @@ impl MappingLeaf {
             .validate_from_json(json_value)
             .map_err(|err_msg| DocParsingError::ValueError(path.join("."), err_msg))?;
 
-        Ok(())
-    }
-
-    pub fn doc_from_json(
-        &self,
-        json_val: JsonValue,
-        document: &mut Document,
-        path: &mut [String],
-        strict_mode: bool,
-    ) -> Result<(), DocParsingError> {
-        if matches!(self.typ, LeafType::TieBreaker) {
-            return check_supplied_tie_breaker_value(
-                json_val.is_null(),
-                strict_mode,
-                path.join("."),
-            );
-        }
-        if json_val.is_null() {
-            // We just ignore `null`.
-            return Ok(());
-        }
-        if let JsonValue::Array(els) = json_val {
-            if self.cardinality == Cardinality::SingleValued {
-                return Err(DocParsingError::MultiValuesNotSupported(path.join(".")));
-            }
-            for el_json_val in els {
-                if el_json_val.is_null() {
-                    // We just ignore `null`.
-                    continue;
-                }
-                if !self.concatenate.is_empty() {
-                    let concat_values = self
-                        .typ
-                        .concatenate_values_from_json(el_json_val.clone())
-                        .map_err(|err_msg| DocParsingError::ValueError(path.join("."), err_msg))?;
-                    for concat_value in concat_values {
-                        for field in &self.concatenate {
-                            document.add_field_value(*field, &concat_value);
-                        }
-                    }
-                }
-                let value = self
-                    .typ
-                    .value_from_json(el_json_val)
-                    .map_err(|err_msg| DocParsingError::ValueError(path.join("."), err_msg))?;
-                document.add_field_value(self.field, &value);
-            }
-            return Ok(());
-        }
-
-        if !self.concatenate.is_empty() {
-            let concat_values = self
-                .typ
-                .concatenate_values_from_json(json_val.clone())
-                .map_err(|err_msg| DocParsingError::ValueError(path.join("."), err_msg))?;
-            for concat_value in concat_values {
-                for field in &self.concatenate {
-                    document.add_field_value(*field, &concat_value);
-                }
-            }
-        }
-        let value = self
-            .typ
-            .value_from_json(json_val)
-            .map_err(|err_msg| DocParsingError::ValueError(path.join("."), err_msg))?;
-        document.add_field_value(self.field, &value);
         Ok(())
     }
 
@@ -670,7 +392,7 @@ fn check_supplied_tie_breaker_value(
     Ok(())
 }
 
-pub(crate) trait NumVal: Sized + FromStr + ToString + Into<TantivyValue> {
+pub(crate) trait NumVal: Sized + FromStr {
     fn from_json_number(num: &serde_json::Number) -> Option<Self>;
 
     fn from_numeric_string(text: &str, coerce: bool) -> Result<Self, String> {
@@ -713,31 +435,6 @@ pub(crate) trait NumVal: Sized + FromStr + ToString + Into<TantivyValue> {
             }
         }
     }
-
-    fn from_json_to_self(json_val: &JsonValue, coerce: bool) -> Result<Self, String> {
-        match json_val {
-            JsonValue::Number(num_val) => Self::from_json_number(num_val).ok_or_else(|| {
-                format!(
-                    "expected {}, got inconvertible JSON number `{}`",
-                    type_name::<Self>(),
-                    num_val
-                )
-            }),
-            JsonValue::String(text) => Self::from_numeric_string(text, coerce),
-            _ => {
-                let message = if coerce {
-                    format!("expected JSON number or string, got `{json_val}`")
-                } else {
-                    format!("expected JSON number, got `{json_val}`")
-                };
-                Err(message)
-            }
-        }
-    }
-
-    fn from_json(json_val: JsonValue, coerce: bool) -> Result<TantivyValue, String> {
-        Self::from_json_to_self(&json_val, coerce).map(Self::into)
-    }
 }
 
 impl NumVal for u64 {
@@ -761,23 +458,6 @@ impl NumVal for f64 {
 pub(crate) struct MappingNode {
     pub branches: fnv::FnvHashMap<String, MappingTree>,
     branches_order: Vec<String>,
-}
-
-fn get_or_insert_path<'a>(
-    path: &[String],
-    mut dynamic_json_obj: &'a mut serde_json::Map<String, JsonValue>,
-) -> &'a mut serde_json::Map<String, JsonValue> {
-    for field_name in path {
-        let child_json_val = dynamic_json_obj
-            .entry(field_name.clone())
-            .or_insert_with(|| JsonValue::Object(Default::default()));
-        dynamic_json_obj = if let JsonValue::Object(child_map) = child_json_val {
-            child_map
-        } else {
-            panic!("Expected Json object.");
-        };
-    }
-    dynamic_json_obj
 }
 
 impl MappingNode {
@@ -872,40 +552,6 @@ impl MappingNode {
         Ok(())
     }
 
-    pub fn doc_from_json(
-        &self,
-        json_obj: serde_json::Map<String, JsonValue>,
-        mode: ModeType,
-        document: &mut Document,
-        path: &mut Vec<String>,
-        dynamic_json_obj: &mut serde_json::Map<String, JsonValue>,
-    ) -> Result<(), DocParsingError> {
-        for (field_name, val) in json_obj {
-            if let Some(child_tree) = self.branches.get(&field_name) {
-                path.push(field_name);
-                child_tree.doc_from_json(val, mode, document, path, dynamic_json_obj)?;
-                path.pop();
-            } else {
-                match mode {
-                    ModeType::Lenient => {
-                        // In lenient mode we simply ignore these unmapped fields.
-                    }
-                    ModeType::Dynamic => {
-                        let dynamic_json_obj_after_path =
-                            get_or_insert_path(path, dynamic_json_obj);
-                        dynamic_json_obj_after_path.insert(field_name, val);
-                    }
-                    ModeType::Strict => {
-                        path.push(field_name);
-                        let field_path = path.join(".");
-                        return Err(DocParsingError::NoSuchFieldInSchema(field_path));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub fn populate_json<'a>(
         &'a self,
         named_doc: &mut BTreeMap<String, Vec<TantivyValue>>,
@@ -959,15 +605,6 @@ impl From<MappingNode> for Vec<FieldMappingEntry> {
 ///
 /// This is the case for `null`, an empty array, and an array containing only `null` elements.
 /// Arrays are only inspected one level deep: nested arrays (e.g. `[[]]`) are not considered empty.
-fn is_empty_json_value(json_value: &JsonValue) -> bool {
-    match json_value {
-        JsonValue::Null => true,
-        JsonValue::Array(elements) => elements.iter().all(JsonValue::is_null),
-        _ => false,
-    }
-}
-
-/// Same as [`is_empty_json_value`] for a borrowed JSON value.
 fn is_empty_borrowed_json_value(json_value: &BorrowedJsonValue) -> bool {
     if json_value.is_null() {
         return true;
@@ -1004,34 +641,6 @@ impl MappingTree {
                 } else {
                     Err(DocParsingError::ValueError(
                         field_path.join("."),
-                        format!("expected an JSON object, got {json_value}"),
-                    ))
-                }
-            }
-        }
-    }
-
-    fn doc_from_json(
-        &self,
-        json_value: JsonValue,
-        mode: ModeType,
-        document: &mut Document,
-        path: &mut Vec<String>,
-        dynamic_json_obj: &mut serde_json::Map<String, JsonValue>,
-    ) -> Result<(), DocParsingError> {
-        match self {
-            MappingTree::Leaf(mapping_leaf) => {
-                mapping_leaf.doc_from_json(json_value, document, path, mode == ModeType::Strict)
-            }
-            MappingTree::Node(mapping_node) => {
-                if is_empty_json_value(&json_value) {
-                    return Ok(());
-                }
-                if let JsonValue::Object(json_obj) = json_value {
-                    mapping_node.doc_from_json(json_obj, mode, document, path, dynamic_json_obj)
-                } else {
-                    Err(DocParsingError::ValueError(
-                        path.join("."),
                         format!("expected an JSON object, got {json_value}"),
                     ))
                 }
@@ -1401,31 +1010,46 @@ mod tests {
     use std::net::IpAddr;
 
     use serde_json::{Value as JsonValue, json};
+    use tantivy::DateTime;
     use tantivy::schema::{Field, IntoIpv6Addr, OwnedValue as TantivyValue, Value};
-    use tantivy::{DateTime, TantivyDocument as Document};
     use time::OffsetDateTime;
     use time::macros::datetime;
 
-    use super::{
-        JsonValueIterator, LeafType, MapOrArrayIter, MappingLeaf, add_key_to_vec_map,
-        extract_val_from_tantivy_val,
-    };
-    use crate::Cardinality;
-    use crate::doc_mapper::date_time_type::QuickwitDateTimeOptions;
-    use crate::doc_mapper::field_mapping_entry::{
-        BinaryFormat, QuickwitBoolOptions, QuickwitBytesOptions, QuickwitIpAddrOptions,
-        QuickwitNumericOptions, QuickwitTextOptions,
-    };
+    use super::{LeafType, MappingLeaf, add_key_to_vec_map, extract_val_from_tantivy_val};
+    use crate::{Cardinality, DocMapper, DocParsingError};
+
+    fn map_single_field(
+        field_mapping: JsonValue,
+        value: JsonValue,
+    ) -> Result<Vec<TantivyValue>, DocParsingError> {
+        let mut field = field_mapping;
+        field
+            .as_object_mut()
+            .unwrap()
+            .insert("name".into(), json!("f"));
+        let mapper: DocMapper = serde_json::from_value(json!({
+            "mode": "strict",
+            "field_mappings": [field]
+        }))
+        .unwrap();
+        let (_, doc) = mapper.doc_from_json_str(&json!({"f": value}).to_string())?;
+        let schema = mapper.schema();
+        let field_id = schema.get_field("f").unwrap();
+        Ok(doc.get_all(field_id).map(TantivyValue::from).collect())
+    }
+
+    fn parse_leaf(field_mapping: JsonValue, value: JsonValue) -> Result<TantivyValue, String> {
+        match map_single_field(field_mapping, value) {
+            Ok(mut values) => Ok(values.pop().unwrap()),
+            Err(DocParsingError::ValueError(_, msg)) => Err(msg),
+            Err(other) => Err(other.to_string()),
+        }
+    }
 
     #[test]
     fn test_field_name_from_field_path() {
-        // not really a possibility, but still, let's test it.
         assert_eq!(super::field_name_for_field_path(&[]), "");
         assert_eq!(super::field_name_for_field_path(&["hello"]), "hello");
-        assert_eq!(
-            super::field_name_for_field_path(&["one", "two", "three"]),
-            "one.two.three"
-        );
         assert_eq!(
             super::field_name_for_field_path(&["one", "two", "three"]),
             "one.two.three"
@@ -1438,236 +1062,188 @@ mod tests {
     }
 
     #[test]
-    fn test_get_or_insert_path() {
-        let mut map = Default::default();
-        super::get_or_insert_path(&["a".to_string(), "b".to_string()], &mut map)
-            .insert("c".to_string(), JsonValue::from(3u64));
+    fn test_parse_numeric_and_bool_mappings() {
         assert_eq!(
-            &serde_json::to_value(&map).unwrap(),
-            &serde_json::json!({
-                "a": {
-                    "b": {
-                        "c": 3u64
-                    }
-                }
-            })
-        );
-        super::get_or_insert_path(&["a".to_string(), "b".to_string()], &mut map)
-            .insert("d".to_string(), JsonValue::from(2u64));
-        assert_eq!(
-            &serde_json::to_value(&map).unwrap(),
-            &serde_json::json!({
-                "a": {
-                    "b": {
-                        "c": 3u64,
-                        "d": 2u64
-                    }
-                }
-            })
-        );
-        super::get_or_insert_path(&["e".to_string()], &mut map)
-            .insert("f".to_string(), JsonValue::from(5u64));
-        assert_eq!(
-            &serde_json::to_value(&map).unwrap(),
-            &serde_json::json!({
-                "a": {
-                    "b": {
-                        "c": 3u64,
-                        "d": 2u64
-                    }
-                },
-                "e": { "f": 5u64 }
-            })
-        );
-        super::get_or_insert_path(&[], &mut map).insert("g".to_string(), JsonValue::from(6u64));
-        assert_eq!(
-            &serde_json::to_value(&map).unwrap(),
-            &serde_json::json!({
-                "a": {
-                    "b": {
-                        "c": 3u64,
-                        "d": 2u64
-                    }
-                },
-                "e": { "f": 5u64 },
-                "g": 6u64
-            })
-        );
-    }
-
-    #[test]
-    fn test_parse_u64_mapping() {
-        let leaf = LeafType::U64(QuickwitNumericOptions::default());
-        assert_eq!(
-            leaf.value_from_json(json!(20i64)).unwrap(),
-            TantivyValue::U64(20u64)
-        );
-    }
-
-    #[test]
-    fn test_parse_u64_coercion() {
-        let leaf = LeafType::U64(QuickwitNumericOptions::default());
-        assert_eq!(
-            leaf.value_from_json(json!("20")).unwrap(),
-            TantivyValue::U64(20u64)
+            parse_leaf(json!({"type": "u64"}), json!(20i64)).unwrap(),
+            TantivyValue::U64(20)
         );
         assert_eq!(
-            leaf.value_from_json(json!("foo")).unwrap_err(),
+            parse_leaf(json!({"type": "u64"}), json!("20")).unwrap(),
+            TantivyValue::U64(20)
+        );
+        assert_eq!(
+            parse_leaf(json!({"type": "u64"}), json!("foo")).unwrap_err(),
             "failed to coerce JSON string `\"foo\"` to u64"
         );
-
-        let numeric_options = QuickwitNumericOptions {
-            coerce: false,
-            ..Default::default()
-        };
-        let leaf = LeafType::U64(numeric_options);
         assert_eq!(
-            leaf.value_from_json(json!("20")).unwrap_err(),
+            parse_leaf(json!({"type": "u64", "coerce": false}), json!("20")).unwrap_err(),
             "expected JSON number, got string `\"20\"`. enable coercion to u64 with the `coerce` \
              parameter in the field mapping"
         );
-    }
-
-    #[test]
-    fn test_parse_u64_negative_should_error() {
-        let leaf = LeafType::U64(QuickwitNumericOptions::default());
         assert_eq!(
-            leaf.value_from_json(json!(-20i64)).unwrap_err(),
+            parse_leaf(json!({"type": "u64"}), json!(-20i64)).unwrap_err(),
             "expected u64, got inconvertible JSON number `-20`"
         );
-    }
-
-    #[test]
-    fn test_parse_i64_mapping() {
-        let leaf = LeafType::I64(QuickwitNumericOptions::default());
         assert_eq!(
-            leaf.value_from_json(json!(20u64)).unwrap(),
-            TantivyValue::I64(20i64)
+            parse_leaf(json!({"type": "i64"}), json!(20u64)).unwrap(),
+            TantivyValue::I64(20)
         );
-    }
-
-    #[test]
-    fn test_parse_i64_from_f64_should_error() {
-        let leaf = LeafType::I64(QuickwitNumericOptions::default());
         assert_eq!(
-            leaf.value_from_json(json!(20.2f64)).unwrap_err(),
+            parse_leaf(json!({"type": "i64"}), json!(20.2f64)).unwrap_err(),
             "expected i64, got inconvertible JSON number `20.2`"
         );
-    }
-
-    #[test]
-    fn test_parse_i64_too_large() {
-        let leaf = LeafType::I64(QuickwitNumericOptions::default());
-        let err = leaf.value_from_json(json!(u64::MAX)).err().unwrap();
         assert_eq!(
-            err,
+            parse_leaf(json!({"type": "i64"}), json!(u64::MAX)).unwrap_err(),
             "expected i64, got inconvertible JSON number `18446744073709551615`"
         );
-    }
-
-    #[test]
-    fn test_parse_f64_from_u64() {
-        let leaf = LeafType::F64(QuickwitNumericOptions::default());
         assert_eq!(
-            leaf.value_from_json(json!(4_000u64)).unwrap(),
+            parse_leaf(json!({"type": "f64"}), json!(4_000u64)).unwrap(),
             TantivyValue::F64(4_000f64)
         );
-    }
-
-    #[test]
-    fn test_parse_bool_mapping() {
-        let leaf = LeafType::Bool(QuickwitBoolOptions::default());
         assert_eq!(
-            leaf.value_from_json(json!(true)).unwrap(),
+            parse_leaf(json!({"type": "bool"}), json!(true)).unwrap(),
             TantivyValue::Bool(true)
+        );
+        assert_eq!(
+            map_single_field(json!({"type": "array<bool>"}), json!([true, false, true])).unwrap(),
+            vec![true.into(), false.into(), true.into()]
+        );
+        assert_eq!(
+            map_single_field(json!({"type": "array<i64>"}), json!([10u64, 20u64])).unwrap(),
+            vec![10i64.into(), 20i64.into()]
+        );
+        assert!(
+            map_single_field(json!({"type": "array<i64>"}), json!(null))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            map_single_field(json!({"type": "array<i64>"}), json!(10u64)).unwrap(),
+            vec![10i64.into()]
+        );
+        assert_eq!(
+            map_single_field(json!({"type": "array<i64>"}), json!([10u64, [1u64, 2u64]]))
+                .unwrap_err()
+                .to_string(),
+            "the field `f` could not be parsed: expected JSON number or string, got `[1,2]`"
         );
     }
 
     #[test]
-    fn test_parse_bool_multivalued() {
-        let typ = LeafType::Bool(QuickwitBoolOptions::default());
-        let field = Field::from_field_id(10);
-        let leaf_entry = MappingLeaf {
-            field,
-            typ,
-            cardinality: Cardinality::MultiValued,
-            concatenate: Vec::new(),
-        };
-        let mut document = Document::default();
-        let mut path = Vec::new();
-        leaf_entry
-            .doc_from_json(json!([true, false, true]), &mut document, &mut path, false)
-            .unwrap();
-        assert_eq!(document.len(), 3);
-        let values: Vec<bool> = document
-            .get_all(field)
-            .flat_map(|val| val.as_bool())
-            .collect();
-        assert_eq!(&values, &[true, false, true])
-    }
-
-    #[test]
-    fn test_parse_ip_addr_from_str() {
-        let leaf = LeafType::IpAddr(QuickwitIpAddrOptions::default());
-        let ips = vec![
+    fn test_parse_ip_text_datetime_and_bytes_mappings() {
+        for ip_str in [
             "127.0.0.0",
             "2605:2700:0:3::4713:93e3",
             "::afff:4567:890a",
             "10.10.12.123",
             "192.168.0.1",
             "2001:db8::1:0:0:1",
-        ];
-        for ip_str in ips {
-            let parsed_ip_addr = leaf.value_from_json(json!(ip_str)).unwrap();
-            let expected_ip_addr =
-                TantivyValue::IpAddr(ip_str.parse::<IpAddr>().unwrap().into_ipv6_addr());
-            assert_eq!(parsed_ip_addr, expected_ip_addr);
+        ] {
+            let parsed = parse_leaf(json!({"type": "ip"}), json!(ip_str)).unwrap();
+            assert_eq!(
+                parsed,
+                TantivyValue::IpAddr(ip_str.parse::<IpAddr>().unwrap().into_ipv6_addr())
+            );
         }
-    }
+        assert!(
+            parse_leaf(json!({"type": "ip"}), json!("foo"))
+                .unwrap_err()
+                .contains("failed to parse IP address `foo`")
+        );
+        assert_eq!(
+            parse_leaf(json!({"type": "ip"}), json!(1200)).unwrap_err(),
+            "expected string, got `1200`"
+        );
 
-    #[test]
-    fn test_parse_ip_addr_should_error() {
-        let typ = LeafType::IpAddr(QuickwitIpAddrOptions::default());
-        let err = typ.value_from_json(json!("foo")).err().unwrap();
-        assert!(err.contains("failed to parse IP address `foo`"));
+        assert_eq!(
+            parse_leaf(json!({"type": "text"}), json!("bacon and eggs")).unwrap(),
+            TantivyValue::Str("bacon and eggs".to_string())
+        );
+        assert_eq!(
+            parse_leaf(json!({"type": "text"}), json!(2u64)).unwrap_err(),
+            "expected string, got `2`"
+        );
 
-        let err = typ.value_from_json(json!(1200)).err().unwrap();
-        assert!(err.contains("expected string, got `1200`"));
-    }
-
-    #[test]
-    fn test_parse_i64_mutivalued() {
-        let typ = LeafType::I64(QuickwitNumericOptions::default());
-        let field = Field::from_field_id(10);
-        let leaf_entry = MappingLeaf {
-            field,
-            typ,
-            cardinality: Cardinality::MultiValued,
-            concatenate: Vec::new(),
-        };
-        let mut document = Document::default();
-        let mut path = Vec::new();
-        leaf_entry
-            .doc_from_json(
-                serde_json::json!([10u64, 20u64]),
-                &mut document,
-                &mut path,
-                false,
+        let dt = datetime!(2021-12-19 17:39:57 UTC);
+        assert_eq!(
+            parse_leaf(
+                json!({"type": "datetime"}),
+                json!("2021-12-19T16:39:57-01:00")
             )
-            .unwrap();
-        assert_eq!(document.len(), 2);
-        let values: Vec<i64> = document
-            .get_all(field)
-            .flat_map(|val| val.as_i64())
-            .collect();
-        assert_eq!(&values, &[10i64, 20i64]);
+            .unwrap(),
+            TantivyValue::Date(DateTime::from_utc(dt))
+        );
+        let unix_ts_secs = OffsetDateTime::now_utc().unix_timestamp();
+        let float_dt = match parse_leaf(
+            json!({"type": "datetime"}),
+            json!(unix_ts_secs as f64 + 0.1),
+        )
+        .unwrap()
+        {
+            TantivyValue::Date(d) => d,
+            other => panic!("expected datetime, got {other:?}"),
+        };
+        assert!((float_dt.into_timestamp_millis() - (unix_ts_secs * 1_000 + 100)).abs() <= 1);
+        assert_eq!(
+            parse_leaf(json!({"type": "datetime"}), json!(unix_ts_secs)).unwrap(),
+            TantivyValue::Date(DateTime::from_timestamp_secs(unix_ts_secs))
+        );
+        assert_eq!(
+            parse_leaf(json!({"type": "datetime"}), json!("foo-datetime")).unwrap_err(),
+            "failed to parse datetime `foo-datetime` using the following formats: `rfc3339`, \
+             `unix_timestamp`"
+        );
+        assert_eq!(
+            parse_leaf(json!({"type": "array<datetime>"}), json!([["foo", "bar"]])).unwrap_err(),
+            "failed to parse datetime: expected a float, integer, or string, got \
+             `[\"foo\",\"bar\"]`"
+        );
+
+        let b64 = parse_leaf(
+            json!({"type": "bytes"}),
+            json!("dGhpcyBpcyBhIGJhc2U2NCBlbmNvZGVkIHN0cmluZw=="),
+        )
+        .unwrap();
+        assert_eq!(
+            (&b64).as_bytes().unwrap(),
+            b"this is a base64 encoded string"
+        );
+        let hex = parse_leaf(
+            json!({"type": "bytes", "input_format": "hex"}),
+            json!("7468697320697320612068657820656e636f64656420737472696e67"),
+        )
+        .unwrap();
+        assert_eq!((&hex).as_bytes().unwrap(), b"this is a hex encoded string");
+        assert_eq!(
+            parse_leaf(json!({"type": "bytes"}), json!(2u64)).unwrap_err(),
+            "expected base64 string, got `2`"
+        );
+        assert_eq!(
+            parse_leaf(json!({"type": "bytes"}), json!("dEwerwer#!%")).unwrap_err(),
+            "expected base64 string, got `dEwerwer#!%`: Invalid symbol 35, offset 8."
+        );
+        let arr = map_single_field(
+            json!({"type": "array<bytes>"}),
+            json!([
+                "dGhpcyBpcyBhIGJhc2U2NCBlbmNvZGVkIHN0cmluZw==",
+                "dGhpcyBpcyBhIGJhc2U2NCBlbmNvZGVkIHN0cmluZw=="
+            ]),
+        )
+        .unwrap();
+        let bytes_vec: Vec<&[u8]> = arr.iter().filter_map(|v| v.as_bytes()).collect();
+        assert_eq!(
+            bytes_vec,
+            [
+                b"this is a base64 encoded string".as_slice(),
+                b"this is a base64 encoded string".as_slice(),
+            ]
+        );
     }
 
     #[test]
     fn test_tie_breaker_document_value() {
-        let field = Field::from_field_id(10);
         let leaf_entry = MappingLeaf {
-            field,
+            field: Field::from_field_id(10),
             typ: LeafType::TieBreaker,
             cardinality: Cardinality::SingleValued,
             concatenate: Vec::new(),
@@ -1682,251 +1258,29 @@ mod tests {
                     strict_mode,
                     &["tie_breaker"],
                 );
-
-                let mut document = Document::default();
-                let mut path = vec!["tie_breaker".to_string()];
-                let parsing_result = leaf_entry.doc_from_json(
-                    serde_json::from_str(json_str).unwrap(),
-                    &mut document,
-                    &mut path,
-                    strict_mode,
-                );
-                assert!(document.get_all(field).next().is_none());
-
+                let mapper: DocMapper = serde_json::from_value(json!({
+                    "mode": if strict_mode { "strict" } else { "lenient" },
+                    "field_mappings": [{"name": "tie_breaker", "type": "tie_breaker"}]
+                }))
+                .unwrap();
+                let parsing_result =
+                    mapper.doc_from_json_str(&format!(r#"{{"tie_breaker":{json_str}}}"#));
                 if strict_mode && !is_null {
-                    for result in [validation_result, parsing_result] {
-                        assert!(matches!(
-                            result,
-                            Err(crate::DocParsingError::ValueError(path, _)) if path == "tie_breaker"
-                        ));
-                    }
+                    assert!(matches!(
+                        validation_result,
+                        Err(DocParsingError::ValueError(path, _)) if path == "tie_breaker"
+                    ));
+                    assert!(matches!(
+                        parsing_result,
+                        Err(DocParsingError::ValueError(path, _)) if path == "tie_breaker"
+                    ));
                 } else {
                     validation_result.unwrap();
-                    parsing_result.unwrap();
+                    let (_, doc) = parsing_result.unwrap();
+                    assert_eq!(doc.len(), 0);
                 }
             }
         }
-    }
-
-    #[test]
-    fn test_parse_null_is_just_ignored() {
-        let typ = LeafType::I64(QuickwitNumericOptions::default());
-        let field = Field::from_field_id(10);
-        let leaf_entry = MappingLeaf {
-            field,
-            typ,
-            cardinality: Cardinality::MultiValued,
-            concatenate: Vec::new(),
-        };
-        let mut document = Document::default();
-        let mut path = Vec::new();
-        leaf_entry
-            .doc_from_json(serde_json::json!(null), &mut document, &mut path, false)
-            .unwrap();
-        assert_eq!(document.len(), 0);
-    }
-
-    #[test]
-    fn test_parse_i64_mutivalued_accepts_scalar() {
-        let typ = LeafType::I64(QuickwitNumericOptions::default());
-        let field = Field::from_field_id(10);
-        let leaf_entry = MappingLeaf {
-            field,
-            typ,
-            cardinality: Cardinality::MultiValued,
-            concatenate: Vec::new(),
-        };
-        let mut document = Document::default();
-        let mut path = Vec::new();
-        leaf_entry
-            .doc_from_json(serde_json::json!(10u64), &mut document, &mut path, false)
-            .unwrap();
-        assert_eq!(document.len(), 1);
-        assert_eq!(document.get_first(field).unwrap().as_i64().unwrap(), 10i64);
-    }
-
-    #[test]
-    fn test_parse_u64_mutivalued_nested_array_forbidden() {
-        let typ = LeafType::I64(QuickwitNumericOptions::default());
-        let field = Field::from_field_id(10);
-        let leaf_entry = MappingLeaf {
-            field,
-            typ,
-            cardinality: Cardinality::MultiValued,
-            concatenate: Vec::new(),
-        };
-        let mut document = Document::default();
-        let mut path = vec!["root".to_string(), "my_field".to_string()];
-        let parse_err = leaf_entry
-            .doc_from_json(
-                serde_json::json!([10u64, [1u64, 2u64]]),
-                &mut document,
-                &mut path,
-                false,
-            )
-            .unwrap_err();
-        assert_eq!(
-            parse_err.to_string(),
-            "the field `root.my_field` could not be parsed: expected JSON number or string, got \
-             `[1,2]`"
-        );
-    }
-
-    #[test]
-    fn test_parse_text() {
-        let typ = LeafType::Text(QuickwitTextOptions::default());
-        let parsed_value = typ.value_from_json(json!("bacon and eggs")).unwrap();
-        assert_eq!(
-            parsed_value,
-            TantivyValue::Str("bacon and eggs".to_string())
-        );
-    }
-
-    #[test]
-    fn test_parse_text_number_should_error() {
-        let typ = LeafType::Text(QuickwitTextOptions::default());
-        let err = typ.value_from_json(json!(2u64)).err().unwrap();
-        assert_eq!(err, "expected string, got `2`");
-    }
-
-    #[test]
-    fn test_parse_date_time_str() {
-        let typ = LeafType::DateTime(QuickwitDateTimeOptions::default());
-        let value = typ
-            .value_from_json(json!("2021-12-19T16:39:57-01:00"))
-            .unwrap();
-        let date_time = datetime!(2021-12-19 17:39:57 UTC);
-        assert_eq!(value, TantivyValue::Date(DateTime::from_utc(date_time)));
-    }
-
-    #[test]
-    fn test_parse_timestamp_float() {
-        let typ = LeafType::DateTime(QuickwitDateTimeOptions::default());
-        let unix_ts_secs = OffsetDateTime::now_utc().unix_timestamp();
-        let value = typ
-            .value_from_json(json!(unix_ts_secs as f64 + 0.1))
-            .unwrap();
-        let date_time = match value {
-            TantivyValue::Date(date_time) => date_time,
-            other => panic!("Expected a tantivy date time, got `{other:?}`."),
-        };
-        assert!((date_time.into_timestamp_millis() - (unix_ts_secs * 1_000 + 100)).abs() <= 1);
-    }
-
-    #[test]
-    fn test_parse_timestamp_int() {
-        let typ = LeafType::DateTime(QuickwitDateTimeOptions::default());
-        let unix_ts_secs = OffsetDateTime::now_utc().unix_timestamp();
-        let value = typ.value_from_json(json!(unix_ts_secs)).unwrap();
-        assert_eq!(
-            value,
-            TantivyValue::Date(DateTime::from_timestamp_secs(unix_ts_secs))
-        );
-    }
-
-    #[test]
-    fn test_parse_date_number_should_error() {
-        let typ = LeafType::DateTime(QuickwitDateTimeOptions::default());
-        let err = typ.value_from_json(json!("foo-datetime")).unwrap_err();
-        assert_eq!(
-            err,
-            "failed to parse datetime `foo-datetime` using the following formats: `rfc3339`, \
-             `unix_timestamp`"
-        );
-    }
-
-    #[test]
-    fn test_parse_date_array_should_error() {
-        let typ = LeafType::DateTime(QuickwitDateTimeOptions::default());
-        let err = typ.value_from_json(json!(["foo", "bar"])).err().unwrap();
-        assert_eq!(
-            err,
-            "failed to parse datetime: expected a float, integer, or string, got \
-             `[\"foo\",\"bar\"]`"
-        );
-    }
-
-    #[test]
-    fn test_parse_bytes() {
-        let typ = LeafType::Bytes(QuickwitBytesOptions::default());
-        let value = typ
-            .value_from_json(json!("dGhpcyBpcyBhIGJhc2U2NCBlbmNvZGVkIHN0cmluZw=="))
-            .unwrap();
-        assert_eq!(
-            (&value).as_bytes().unwrap(),
-            b"this is a base64 encoded string"
-        );
-    }
-
-    #[test]
-    fn test_parse_bytes_hex() {
-        let typ = LeafType::Bytes(QuickwitBytesOptions {
-            input_format: BinaryFormat::Hex,
-            ..QuickwitBytesOptions::default()
-        });
-        let value = typ
-            .value_from_json(json!(
-                "7468697320697320612068657820656e636f64656420737472696e67"
-            ))
-            .unwrap();
-        assert_eq!(
-            (&value).as_bytes().unwrap(),
-            b"this is a hex encoded string"
-        );
-    }
-
-    #[test]
-    fn test_parse_bytes_number_should_err() {
-        let typ = LeafType::Bytes(QuickwitBytesOptions::default());
-        let error = typ.value_from_json(json!(2u64)).err().unwrap();
-        assert_eq!(error, "expected base64 string, got `2`");
-    }
-
-    #[test]
-    fn test_parse_bytes_invalid_base64() {
-        let typ = LeafType::Bytes(QuickwitBytesOptions::default());
-        let error = typ.value_from_json(json!("dEwerwer#!%")).err().unwrap();
-        assert_eq!(
-            error,
-            "expected base64 string, got `dEwerwer#!%`: Invalid symbol 35, offset 8."
-        );
-    }
-
-    #[test]
-    fn test_parse_array_of_bytes() {
-        let typ = LeafType::Bytes(QuickwitBytesOptions::default());
-        let field = Field::from_field_id(10);
-        let leaf_entry = MappingLeaf {
-            field,
-            typ,
-            cardinality: Cardinality::MultiValued,
-            concatenate: Vec::new(),
-        };
-        let mut document = Document::default();
-        let mut path = vec!["root".to_string(), "my_field".to_string()];
-        leaf_entry
-            .doc_from_json(
-                serde_json::json!([
-                    "dGhpcyBpcyBhIGJhc2U2NCBlbmNvZGVkIHN0cmluZw==",
-                    "dGhpcyBpcyBhIGJhc2U2NCBlbmNvZGVkIHN0cmluZw=="
-                ]),
-                &mut document,
-                &mut path,
-                false,
-            )
-            .unwrap();
-        assert_eq!(document.len(), 2);
-        let bytes_vec: Vec<&[u8]> = document
-            .get_all(field)
-            .flat_map(|val| val.as_bytes())
-            .collect();
-        assert_eq!(
-            &bytes_vec[..],
-            &[
-                b"this is a base64 encoded string",
-                b"this is a base64 encoded string"
-            ]
-        )
     }
 
     #[test]
@@ -1951,56 +1305,6 @@ mod tests {
         assert_eq!(super::build_field_path_from_str("\\."), vec!["."]);
         assert_eq!(super::build_field_path_from_str("a."), vec!["a"]);
         assert_eq!(super::build_field_path_from_str(".a"), vec!["", "a"]);
-    }
-
-    #[test]
-    fn test_map_or_array_iter() {
-        // single element
-        let single_value = MapOrArrayIter::Value(json!({"a": "b", "c": 4}));
-        let res: Vec<_> = single_value.collect();
-        assert_eq!(res, vec![json!({"a": "b", "c": 4})]);
-
-        // array of elements
-        let multiple_values =
-            MapOrArrayIter::Array(vec![json!({"a": "b", "c": 4}), json!(5)].into_iter());
-        let res: Vec<_> = multiple_values.collect();
-        assert_eq!(res, vec![json!({"a": "b", "c": 4}), json!(5)]);
-
-        // map of elements
-        let multiple_values = MapOrArrayIter::Map(
-            json!({"a": {"a": "b", "c": 4}, "b":5})
-                .as_object()
-                .unwrap()
-                .clone()
-                .into_iter(),
-        );
-        let res: Vec<_> = multiple_values.collect();
-        assert_eq!(res, vec![json!({"a": "b", "c": 4}), json!(5)]);
-    }
-
-    #[test]
-    fn test_json_value_iterator() {
-        assert_eq!(
-            JsonValueIterator::new(json!(5)).collect::<Vec<_>>(),
-            vec![json!(5)]
-        );
-        assert_eq!(
-            JsonValueIterator::new(json!([5, "a"])).collect::<Vec<_>>(),
-            vec![json!(5), json!("a")]
-        );
-        assert_eq!(
-            JsonValueIterator::new(json!({"a":1, "b": 2})).collect::<Vec<_>>(),
-            vec![json!(1), json!(2)]
-        );
-        assert_eq!(
-            JsonValueIterator::new(json!([{"a":1, "b": 2}, "a"])).collect::<Vec<_>>(),
-            vec![json!(1), json!(2), json!("a")]
-        );
-        assert_eq!(
-            JsonValueIterator::new(json!([{"a":1, "b": 2}, {"a": {"b": [3, 4]}}]))
-                .collect::<Vec<_>>(),
-            vec![json!(1), json!(2), json!(3), json!(4)]
-        );
     }
 
     #[test]

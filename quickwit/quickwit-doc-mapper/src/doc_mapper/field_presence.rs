@@ -14,27 +14,8 @@
 
 use fnv::FnvHashSet;
 use quickwit_common::PathHasher;
-use tantivy::Document;
 use tantivy::schema::document::{ReferenceValue, ReferenceValueLeaf};
 use tantivy::schema::{Field, FieldType, Schema, Value};
-
-/// Populates the field presence for a document.
-///
-/// The field presence is a set of hashes that represent the fields that are present in the
-/// document. Each hash is computed from the field path.
-///
-/// It is only added if the field is indexed and not fast.
-pub(crate) fn populate_field_presence<D: Document>(
-    document: &D,
-    schema: &Schema,
-    populate_object_fields: bool,
-) -> FnvHashSet<u64> {
-    populate_field_presence_iter(
-        document.iter_fields_and_values(),
-        schema,
-        populate_object_fields,
-    )
-}
 
 pub(crate) fn populate_field_presence_iter<'a, V: Value<'a>>(
     fields_and_values: impl Iterator<Item = (Field, V)>,
@@ -135,10 +116,22 @@ impl SubfieldsPopulator {
 
 #[cfg(test)]
 mod tests {
-    use tantivy::TantivyDocument;
     use tantivy::schema::*;
+    use tantivy::{Document, TantivyDocument};
 
     use super::*;
+
+    fn populate_field_presence<D: Document>(
+        document: &D,
+        schema: &Schema,
+        populate_object_fields: bool,
+    ) -> FnvHashSet<u64> {
+        populate_field_presence_iter(
+            document.iter_fields_and_values(),
+            schema,
+            populate_object_fields,
+        )
+    }
 
     #[test]
     fn test_populate_field_presence_basic() {

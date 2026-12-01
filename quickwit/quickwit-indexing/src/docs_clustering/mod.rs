@@ -46,10 +46,9 @@ use std::hash::Hash;
 use std::mem::size_of;
 
 use hashbrown::HashMap as RawHashMap;
-use hashbrown::hash_map::{Entry, EntryRef};
 use quickwit_config::{ClusteringKey, DocsClusteringConfig};
 use quickwit_doc_mapper::{
-    ByteDictionary, MappedDoc, QuickwitDocData, QuickwitLeafValue, QuickwitObject, QuickwitValue,
+    ByteDictionary, MappedDoc, QuickwitDocData, QuickwitLeafValue, QuickwitValue,
 };
 use rustc_hash::FxBuildHasher;
 
@@ -77,12 +76,6 @@ impl PathLookup {
         }
         Some(&self.key_ids)
     }
-
-    fn mem_usage(&self) -> usize {
-        self.segments.capacity() * size_of::<String>()
-            + self.segments.iter().map(String::capacity).sum::<usize>()
-            + self.key_ids.capacity() * size_of::<u32>()
-    }
 }
 
 enum Grouping {
@@ -91,32 +84,7 @@ enum Grouping {
     Structure,
 }
 
-#[derive(Debug, Eq, PartialEq)]
-enum GroupKey<'a> {
-    Ignored,
-    FieldDictId(u32),
-    FieldInline(&'a str),
-    Tokenized { text: &'a str, max_tokens: usize },
-    Structure(u64),
-}
-
-#[derive(Clone, Copy)]
-enum ExtractedStr<'a> {
-    DictId(u32),
-    Inline(&'a str),
-}
-
-impl<'a> ExtractedStr<'a> {
-    #[inline]
-    fn as_str(self, dict: &'a ByteDictionary) -> &'a str {
-        match self {
-            Self::DictId(id) => dict.get_str(id),
-            Self::Inline(text) => text,
-        }
-    }
-}
-
-fn extract_str<'a>(value: QuickwitValue<'a>, path: &[u32]) -> Option<ExtractedStr<'a>> {
+fn extract_str<'a>(value: QuickwitValue<'a>, path: &[u32]) -> Option<QuickwitLeafValue<'a>> {
     match value {
         QuickwitValue::Array(array) => array.first().and_then(|value| extract_str(value, path)),
         QuickwitValue::Object(object) => {
@@ -125,17 +93,15 @@ fn extract_str<'a>(value: QuickwitValue<'a>, path: &[u32]) -> Option<ExtractedSt
                 .get_by_id(key_id)
                 .and_then(|value| extract_str(value, rest))
         }
-        QuickwitValue::Leaf(_) if !path.is_empty() => None,
-        QuickwitValue::Leaf(QuickwitLeafValue::String(id)) => Some(ExtractedStr::DictId(id)),
-        QuickwitValue::Leaf(QuickwitLeafValue::InlineString(text)) => {
-            Some(ExtractedStr::Inline(text))
-        }
+        QuickwitValue::Leaf(
+            leaf @ (QuickwitLeafValue::String(_) | QuickwitLeafValue::InlineString(_)),
+        ) if path.is_empty() => Some(leaf),
         QuickwitValue::Leaf(_) => None,
     }
 }
 
 #[derive(Default)]
-enum Children<T> {
+enum Children {
     #[default]
     Empty,
     /// `ClusteringKey::Field`: interned values keyed by `u32` dict_id (zero string reads or
@@ -143,31 +109,22 @@ enum Children<T> {
     /// strings. Invariant: within one `QuickwitDocData`, a string value is either always interned
     /// under one `u32` ID or always inline, so `interned` and `inline` have disjoint string keys.
     Field {
-        interned: FastMap<u32, GroupNode<T>>,
-        inline: Option<Box<FastMap<Box<str>, GroupNode<T>>>>,
+        interned: FastMap<u32, GroupNode>,
+        inline: Option<Box<FastMap<Box<str>, GroupNode>>>,
     },
     /// `ClusteringKey::Tokenized`: token-type byte sequence.
-    Bytes(FastMap<Box<[u8]>, GroupNode<T>>),
+    Bytes(FastMap<Box<[u8]>, GroupNode>),
     /// `ClusteringKey::Structure`: 64-bit structure hash.
-    Structure(FastMap<u64, GroupNode<T>>),
+    Structure(FastMap<u64, GroupNode>),
 }
 
-struct GroupNode<T> {
-    children: Children<T>,
+#[derive(Default)]
+struct GroupNode {
+    children: Children,
     // Keep ignored values separate so the empty string / empty token pattern still has its own
     // group.
-    ignored: Option<Box<GroupNode<T>>>,
-    documents: Vec<T>,
-}
-
-impl<T> Default for GroupNode<T> {
-    fn default() -> Self {
-        Self {
-            children: Children::Empty,
-            ignored: None,
-            documents: Vec::new(),
-        }
-    }
+    ignored: Option<Box<GroupNode>>,
+    documents: Vec<MappedDoc>,
 }
 
 #[inline]
@@ -179,213 +136,75 @@ fn reserve_for_insert<K: Eq + Hash, V>(map: &mut FastMap<K, V>, mem_usage: &mut 
     }
 }
 
-impl<T> GroupNode<T> {
-    // Locate the leaf before moving the document whose keys we borrow.
-    fn leaf<'a>(
-        &mut self,
-        mut group_keys: impl Iterator<Item = GroupKey<'a>>,
-        token_buf: &mut Vec<u8>,
-        mem_usage: &mut usize,
-    ) -> &mut Vec<T> {
-        let Some(key) = group_keys.next() else {
-            return &mut self.documents;
-        };
-        let child = match key {
-            GroupKey::Ignored => self.ignored.get_or_insert_with(|| {
-                *mem_usage += size_of::<Self>();
-                Box::default()
-            }),
-            GroupKey::FieldDictId(dict_id) => {
-                if matches!(self.children, Children::Empty) {
-                    self.children = Children::Field {
-                        interned: FastMap::default(),
-                        inline: None,
-                    };
-                }
-                let Children::Field { interned, .. } = &mut self.children else {
-                    unreachable!("mismatched clustering key kind at level");
-                };
-                reserve_for_insert(interned, mem_usage);
-                match interned.entry(dict_id) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(Self::default()),
-                }
-            }
-            GroupKey::FieldInline(text) => {
-                if matches!(self.children, Children::Empty) {
-                    self.children = Children::Field {
-                        interned: FastMap::default(),
-                        inline: None,
-                    };
-                }
-                let Children::Field { inline, .. } = &mut self.children else {
-                    unreachable!("mismatched clustering key kind at level");
-                };
-                let map = inline.get_or_insert_with(|| {
-                    *mem_usage += size_of::<FastMap<Box<str>, Self>>();
-                    Box::default()
-                });
-                reserve_for_insert(map, mem_usage);
-                match map.entry_ref(text) {
-                    EntryRef::Occupied(entry) => entry.into_mut(),
-                    EntryRef::Vacant(entry) => {
-                        *mem_usage += text.len();
-                        entry.insert(Self::default())
-                    }
-                }
-            }
-            GroupKey::Tokenized { text, max_tokens } => {
-                token_buf.clear();
-                token_buf.extend(
-                    tokenizer::tokenize(text)
-                        .take(max_tokens)
-                        .map(|span| span.token_type as u8),
-                );
-                if matches!(self.children, Children::Empty) {
-                    self.children = Children::Bytes(FastMap::default());
-                }
-                let Children::Bytes(map) = &mut self.children else {
-                    unreachable!("mismatched clustering key kind at level");
-                };
-                reserve_for_insert(map, mem_usage);
-                match map.entry_ref(token_buf.as_slice()) {
-                    EntryRef::Occupied(entry) => entry.into_mut(),
-                    EntryRef::Vacant(entry) => {
-                        *mem_usage += token_buf.len();
-                        entry.insert(Self::default())
-                    }
-                }
-            }
-            GroupKey::Structure(hash) => {
-                if matches!(self.children, Children::Empty) {
-                    self.children = Children::Structure(FastMap::default());
-                }
-                let Children::Structure(map) = &mut self.children else {
-                    unreachable!("mismatched clustering key kind at level");
-                };
-                reserve_for_insert(map, mem_usage);
-                match map.entry(hash) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(Self::default()),
-                }
-            }
-        };
-        child.leaf(group_keys, token_buf, mem_usage)
-    }
-
-    fn collect_group_sizes(&self, dict: &ByteDictionary, sizes: &mut Vec<usize>) {
-        if !self.documents.is_empty() {
-            sizes.push(self.documents.len());
-        }
-        if let Some(ignored) = &self.ignored {
-            ignored.collect_group_sizes(dict, sizes);
-        }
-        match &self.children {
-            Children::Empty => {}
-            Children::Field { interned, inline } => {
-                let inline_len = inline.as_ref().map(|map| map.len()).unwrap_or(0);
-                let mut children: Vec<(&str, &Self)> =
-                    Vec::with_capacity(interned.len() + inline_len);
-                children.extend(
-                    interned
-                        .iter()
-                        .map(|(&id, child)| (dict.get_str(id), child)),
-                );
-                if let Some(inline) = inline {
-                    children.extend(inline.iter().map(|(key, child)| (key.as_ref(), child)));
-                }
-                children.sort_unstable_by_key(|&(key, _)| key);
-                for (_, child) in children {
-                    child.collect_group_sizes(dict, sizes);
-                }
-            }
-            Children::Bytes(map) => {
-                let mut children: Vec<(&[u8], &Self)> =
-                    map.iter().map(|(k, v)| (k.as_ref(), v)).collect();
-                children.sort_unstable_by_key(|&(key, _)| key);
-                for (_, child) in children {
-                    child.collect_group_sizes(dict, sizes);
-                }
-            }
-            Children::Structure(map) => {
-                let mut children: Vec<(u64, &Self)> = map.iter().map(|(&k, v)| (k, v)).collect();
-                children.sort_unstable_by_key(|&(key, _)| key);
-                for (_, child) in children {
-                    child.collect_group_sizes(dict, sizes);
-                }
-            }
-        }
+impl GroupNode {
+    fn ignored_child(&mut self, mem_usage: &mut usize) -> &mut Self {
+        self.ignored.get_or_insert_with(|| {
+            *mem_usage += size_of::<Self>();
+            Box::default()
+        })
     }
 
     fn drain<E>(
         self,
         dict: &ByteDictionary,
-        visit: &mut impl FnMut(T) -> Result<(), E>,
+        visit_group: &mut impl FnMut(Vec<MappedDoc>) -> Result<(), E>,
     ) -> Result<(), E> {
-        for document in self.documents {
-            visit(document)?;
+        if !self.documents.is_empty() {
+            visit_group(self.documents)?;
         }
         if let Some(ignored) = self.ignored {
-            ignored.drain(dict, visit)?;
+            ignored.drain(dict, visit_group)?;
         }
         match self.children {
             Children::Empty => {}
-            Children::Field { interned, inline } => match inline {
-                None => {
-                    let mut children: Vec<(u32, Self)> = interned.into_iter().collect();
-                    children.sort_unstable_by_key(|&(id, _)| dict.get_str(id));
-                    for (_, child) in children {
-                        child.drain(dict, visit)?;
-                    }
+            Children::Field { interned, inline } => {
+                enum FieldKey {
+                    Interned(u32),
+                    Inline(Box<str>),
                 }
-                Some(inline) => {
-                    enum FieldEntry<T> {
-                        Interned(u32, GroupNode<T>),
-                        Inline(Box<str>, GroupNode<T>),
-                    }
-                    impl<T> FieldEntry<T> {
-                        fn as_str<'a>(&'a self, dict: &'a ByteDictionary) -> &'a str {
-                            match self {
-                                Self::Interned(id, _) => dict.get_str(*id),
-                                Self::Inline(text, _) => text,
-                            }
+                impl FieldKey {
+                    fn as_str<'a>(&'a self, dict: &'a ByteDictionary) -> &'a str {
+                        match self {
+                            Self::Interned(id) => dict.get_str(*id),
+                            Self::Inline(text) => text,
                         }
                     }
-                    let mut children: Vec<FieldEntry<T>> =
-                        Vec::with_capacity(interned.len() + inline.len());
-                    children.extend(
-                        interned
-                            .into_iter()
-                            .map(|(id, child)| FieldEntry::Interned(id, child)),
-                    );
+                }
+                let inline_len = inline.as_ref().map(|map| map.len()).unwrap_or(0);
+                let mut children: Vec<(FieldKey, Self)> =
+                    Vec::with_capacity(interned.len() + inline_len);
+                children.extend(
+                    interned
+                        .into_iter()
+                        .map(|(id, child)| (FieldKey::Interned(id), child)),
+                );
+                if let Some(inline) = inline {
                     children.extend(
                         inline
                             .into_iter()
-                            .map(|(text, child)| FieldEntry::Inline(text, child)),
+                            .map(|(text, child)| (FieldKey::Inline(text), child)),
                     );
-                    children
-                        .sort_unstable_by(|left, right| left.as_str(dict).cmp(right.as_str(dict)));
-                    for entry in children {
-                        let child = match entry {
-                            FieldEntry::Interned(_, child) | FieldEntry::Inline(_, child) => child,
-                        };
-                        child.drain(dict, visit)?;
-                    }
                 }
-            },
+                children.sort_unstable_by(|(left, _), (right, _)| {
+                    left.as_str(dict).cmp(right.as_str(dict))
+                });
+                for (_, child) in children {
+                    child.drain(dict, visit_group)?;
+                }
+            }
             Children::Bytes(map) => {
                 // Collecting drops the hash table before visiting children.
                 let mut children: Vec<_> = map.into_iter().collect();
                 children.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
                 for (_, child) in children {
-                    child.drain(dict, visit)?;
+                    child.drain(dict, visit_group)?;
                 }
             }
             Children::Structure(map) => {
                 let mut children: Vec<_> = map.into_iter().collect();
                 children.sort_unstable_by_key(|&(hash, _)| hash);
                 for (_, child) in children {
-                    child.drain(dict, visit)?;
+                    child.drain(dict, visit_group)?;
                 }
             }
         }
@@ -393,55 +212,12 @@ impl<T> GroupNode<T> {
     }
 }
 
-fn build_grouping(keys: &[ClusteringKey]) -> Vec<Grouping> {
-    keys.iter()
-        .map(|key| match key {
-            ClusteringKey::Field(path) => Grouping::Field {
-                path: PathLookup::new(path),
-            },
-            ClusteringKey::Tokenized { path, max_tokens } => Grouping::Tokenized {
-                path: PathLookup::new(path),
-                max_tokens: max_tokens.unwrap_or(DEFAULT_MAX_GROUPING_TOKENS),
-            },
-            ClusteringKey::Structure => Grouping::Structure,
-        })
-        .collect()
-}
-
-fn group_keys<'a>(
-    grouping: &'a mut [Grouping],
-    root_object: QuickwitObject<'a>,
-    structure_hash: u64,
-    dict: &'a ByteDictionary,
-) -> impl Iterator<Item = GroupKey<'a>> + 'a {
-    let root = QuickwitValue::Object(root_object);
-    grouping.iter_mut().map(move |key| match key {
-        Grouping::Field { path } => path
-            .resolve(dict)
-            .and_then(|ids| extract_str(root, ids))
-            .map(|extracted| match extracted {
-                ExtractedStr::DictId(id) => GroupKey::FieldDictId(id),
-                ExtractedStr::Inline(text) => GroupKey::FieldInline(text),
-            })
-            .unwrap_or(GroupKey::Ignored),
-        Grouping::Tokenized { path, max_tokens } => path
-            .resolve(dict)
-            .and_then(|ids| extract_str(root, ids))
-            .map(|extracted| GroupKey::Tokenized {
-                text: extracted.as_str(dict),
-                max_tokens: *max_tokens,
-            })
-            .unwrap_or(GroupKey::Ignored),
-        Grouping::Structure => GroupKey::Structure(structure_hash),
-    })
-}
-
 /// Buffers mapped [`MappedDoc`] instances in cluster order until split finalization.
 ///
 /// All documents pushed into a [`DocClusterer`] must belong to the same [`QuickwitDocData`].
 pub struct DocClusterer {
     grouping: Vec<Grouping>,
-    root: GroupNode<MappedDoc>,
+    root: GroupNode,
     token_buf: Vec<u8>,
     mem_usage: usize,
 }
@@ -450,21 +226,25 @@ impl DocClusterer {
     /// Validates `config` and initializes a clusterer.
     pub fn new(config: &DocsClusteringConfig) -> anyhow::Result<Self> {
         config.validate()?;
-        let grouping = build_grouping(&config.group_by);
-        let mem_usage = size_of::<Self>()
-            + grouping.capacity() * size_of::<Grouping>()
-            + grouping
-                .iter()
-                .map(|key| match key {
-                    Grouping::Field { path } | Grouping::Tokenized { path, .. } => path.mem_usage(),
-                    Grouping::Structure => 0,
-                })
-                .sum::<usize>();
+        let grouping: Vec<Grouping> = config
+            .group_by
+            .iter()
+            .map(|key| match key {
+                ClusteringKey::Field(path) => Grouping::Field {
+                    path: PathLookup::new(path),
+                },
+                ClusteringKey::Tokenized { path, max_tokens } => Grouping::Tokenized {
+                    path: PathLookup::new(path),
+                    max_tokens: max_tokens.unwrap_or(DEFAULT_MAX_GROUPING_TOKENS),
+                },
+                ClusteringKey::Structure => Grouping::Structure,
+            })
+            .collect();
         Ok(Self {
             grouping,
             root: GroupNode::default(),
             token_buf: Vec::new(),
-            mem_usage,
+            mem_usage: size_of::<Self>(),
         })
     }
 
@@ -474,28 +254,88 @@ impl DocClusterer {
     /// `data` instance.
     pub fn push(&mut self, document: MappedDoc, data: &QuickwitDocData) {
         self.mem_usage += document.bindings_mem_usage();
-        let root_object = document.as_object(data);
-        let structure_hash = document.structure_hash();
-        let leaf = self.root.leaf(
-            group_keys(
-                &mut self.grouping,
-                root_object,
-                structure_hash,
-                data.dictionary(),
-            ),
-            &mut self.token_buf,
-            &mut self.mem_usage,
-        );
-        let capacity = leaf.capacity();
-        leaf.push(document);
-        self.mem_usage += (leaf.capacity() - capacity) * size_of::<MappedDoc>();
-    }
-
-    /// Returns leaf group counts in drain order.
-    pub fn group_sizes(&self, dict: &ByteDictionary) -> Vec<usize> {
-        let mut sizes = Vec::new();
-        self.root.collect_group_sizes(dict, &mut sizes);
-        sizes
+        let root = QuickwitValue::Object(document.as_object(data));
+        let dict = data.dictionary();
+        let mut node = &mut self.root;
+        for key in &mut self.grouping {
+            node = match key {
+                Grouping::Field { path } => {
+                    match path.resolve(dict).and_then(|ids| extract_str(root, ids)) {
+                        Some(leaf) => {
+                            if matches!(node.children, Children::Empty) {
+                                node.children = Children::Field {
+                                    interned: FastMap::default(),
+                                    inline: None,
+                                };
+                            }
+                            let Children::Field { interned, inline } = &mut node.children else {
+                                unreachable!("mismatched clustering key kind at level");
+                            };
+                            match leaf {
+                                QuickwitLeafValue::String(dict_id) => {
+                                    reserve_for_insert(interned, &mut self.mem_usage);
+                                    interned.entry(dict_id).or_default()
+                                }
+                                QuickwitLeafValue::InlineString(text) => {
+                                    let map = inline.get_or_insert_with(|| {
+                                        self.mem_usage += size_of::<FastMap<Box<str>, GroupNode>>();
+                                        Box::default()
+                                    });
+                                    reserve_for_insert(map, &mut self.mem_usage);
+                                    map.entry_ref(text).or_insert_with(|| {
+                                        self.mem_usage += text.len();
+                                        GroupNode::default()
+                                    })
+                                }
+                                _ => unreachable!("extract_str only yields string leaves"),
+                            }
+                        }
+                        None => node.ignored_child(&mut self.mem_usage),
+                    }
+                }
+                Grouping::Tokenized { path, max_tokens } => {
+                    match path
+                        .resolve(dict)
+                        .and_then(|ids| extract_str(root, ids))
+                        .and_then(|leaf| leaf.as_str(dict))
+                    {
+                        Some(text) => {
+                            self.token_buf.clear();
+                            self.token_buf.extend(
+                                tokenizer::tokenize(text)
+                                    .take(*max_tokens)
+                                    .map(|token_type| token_type as u8),
+                            );
+                            if matches!(node.children, Children::Empty) {
+                                node.children = Children::Bytes(FastMap::default());
+                            }
+                            let Children::Bytes(map) = &mut node.children else {
+                                unreachable!("mismatched clustering key kind at level");
+                            };
+                            reserve_for_insert(map, &mut self.mem_usage);
+                            map.entry_ref(self.token_buf.as_slice()).or_insert_with(|| {
+                                self.mem_usage += self.token_buf.len();
+                                GroupNode::default()
+                            })
+                        }
+                        None => node.ignored_child(&mut self.mem_usage),
+                    }
+                }
+                Grouping::Structure => {
+                    if matches!(node.children, Children::Empty) {
+                        node.children = Children::Structure(FastMap::default());
+                    }
+                    let Children::Structure(map) = &mut node.children else {
+                        unreachable!("mismatched clustering key kind at level");
+                    };
+                    reserve_for_insert(map, &mut self.mem_usage);
+                    map.entry(document.structure_hash()).or_default()
+                }
+            };
+        }
+        let capacity = node.documents.capacity();
+        node.documents.push(document);
+        self.mem_usage += (node.documents.capacity() - capacity) * size_of::<MappedDoc>();
     }
 
     /// Estimated retained memory across buffered document bindings and grouping structures.
@@ -504,12 +344,12 @@ impl DocClusterer {
         self.mem_usage + self.token_buf.capacity()
     }
 
-    /// Consumes the clusterer and visits every document in cluster order.
+    /// Consumes the clusterer and visits each leaf group of documents in cluster order.
     pub fn drain<E>(
         self,
         dict: &ByteDictionary,
-        visit: &mut impl FnMut(MappedDoc) -> Result<(), E>,
+        visit_group: &mut impl FnMut(Vec<MappedDoc>) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.root.drain(dict, visit)
+        self.root.drain(dict, visit_group)
     }
 }

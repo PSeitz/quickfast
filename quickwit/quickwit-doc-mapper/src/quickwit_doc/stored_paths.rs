@@ -16,8 +16,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tantivy::schema::{Field, Schema};
 use tantivy::store::dict_encoded::encode_path_segment;
 
-use super::tantivy_document::{Binding, DynamicEntry, FieldBindings};
-use super::{ByteDictionary, QuickwitObject, QuickwitValue, decode_value, read_u32};
+use super::tantivy_document::{
+    Binding, DynamicChild, DynamicEntry, FieldBindings, next_dynamic_entry,
+};
+use super::{ByteDictionary, QuickwitObject, QuickwitValue, decode_value};
 
 const UNSET_PATH_ID: u32 = u32::MAX;
 
@@ -38,7 +40,6 @@ pub(crate) struct StoredPathTable {
     field_to_path: Vec<u32>,
     children: FxHashMap<u64, u32>,
     seen_paths_hashes: FxHashSet<u64>,
-    fields_registered: bool,
 }
 
 impl StoredPathTable {
@@ -51,7 +52,7 @@ impl StoredPathTable {
     #[inline]
     pub(crate) fn lookup_field(&self, field: Field) -> Option<u32> {
         let id = *self.field_to_path.get(field.field_id() as usize)?;
-        if id == UNSET_PATH_ID { None } else { Some(id) }
+        (id != UNSET_PATH_ID).then_some(id)
     }
 
     #[inline]
@@ -82,69 +83,45 @@ impl StoredPathTable {
         dictionary: &ByteDictionary,
         schema: &Schema,
     ) {
-        if !self.fields_registered {
+        if self.field_to_path.is_empty() {
+            self.field_to_path
+                .resize(schema.num_fields(), UNSET_PATH_ID);
             for (field, field_entry) in schema.fields() {
                 if field_entry.is_stored() {
-                    self.intern_field(field, schema);
+                    let path_id = self.ranges.len() as u32;
+                    let start = self.bytes.len() as u32;
+                    encode_path_segment(&mut self.bytes, field_entry.name());
+                    self.ranges.push((start, self.bytes.len() as u32));
+                    self.field_to_path[field.field_id() as usize] = path_id;
                 }
             }
-            self.fields_registered = true;
         }
         if !self.seen_paths_hashes.insert(paths_hash) {
             return;
         }
-        let values = bindings.values();
-        let mut idx = 0;
-        while idx < values.len() {
-            let field = values[idx].0;
-            let mut end = idx + 1;
-            while end < values.len() && values[end].0 == field {
-                end += 1;
-            }
-            if schema.get_field_entry(field).is_stored() {
-                let field_path_id = self.intern_field(field, schema);
-                if end - idx == 1 {
-                    match values[idx].1 {
-                        Binding::Dynamic => {
-                            self.register_dynamic_entries(
-                                field_path_id,
-                                bindings.dynamic(),
-                                doc_nodes,
-                                dictionary,
-                            );
-                        }
-                        Binding::Original { offset, .. } => {
-                            let (value, _) = decode_value(&doc_nodes[offset as usize..], offset);
-                            if let QuickwitValue::Object(object) = value {
-                                self.register_object(field_path_id, object, dictionary);
-                            }
-                        }
-                        _ => {}
+        for group in bindings.values.chunk_by(|a, b| a.0 == b.0) {
+            if let [(field, binding)] = group
+                && let Some(field_path_id) = self.lookup_field(*field)
+            {
+                match *binding {
+                    Binding::Dynamic => {
+                        self.register_dynamic_entries(
+                            field_path_id,
+                            &bindings.dynamic,
+                            doc_nodes,
+                            dictionary,
+                        );
                     }
+                    Binding::Original { offset, .. } => {
+                        let (value, _) = decode_value(&doc_nodes[offset as usize..], offset);
+                        if let QuickwitValue::Object(object) = value {
+                            self.register_object(field_path_id, object, dictionary);
+                        }
+                    }
+                    Binding::Computed(_) => {}
                 }
             }
-            idx = end;
         }
-    }
-
-    #[inline]
-    fn intern_field(&mut self, field: Field, schema: &Schema) -> u32 {
-        let field_idx = field.field_id() as usize;
-        if field_idx < self.field_to_path.len() {
-            let existing = self.field_to_path[field_idx];
-            if existing != UNSET_PATH_ID {
-                return existing;
-            }
-        } else {
-            self.field_to_path.resize(field_idx + 1, UNSET_PATH_ID);
-        }
-        let path_id = self.ranges.len() as u32;
-        let start = self.bytes.len() as u32;
-        encode_path_segment(&mut self.bytes, schema.get_field_name(field));
-        let end = self.bytes.len() as u32;
-        self.ranges.push((start, end));
-        self.field_to_path[field_idx] = path_id;
-        path_id
     }
 
     #[inline]
@@ -184,38 +161,22 @@ impl StoredPathTable {
         }
     }
 
-    fn register_dynamic_entries(
+    fn register_dynamic_entries<'a>(
         &mut self,
         parent_path_id: u32,
-        mut entries: &[DynamicEntry],
-        doc_nodes: &[u8],
+        mut entries: &'a [DynamicEntry],
+        doc_nodes: &'a [u8],
         dictionary: &ByteDictionary,
     ) {
-        while let Some((&entry, rest)) = entries.split_first() {
-            match entry {
-                DynamicEntry::Whole(entry_offset) => {
-                    let key_id = read_u32(&doc_nodes[entry_offset as usize..]);
-                    let val_offset = entry_offset + 4;
-                    let child_path_id = self.intern_child(parent_path_id, key_id, dictionary);
-                    let (value, _) = decode_value(&doc_nodes[val_offset as usize..], val_offset);
-                    if let QuickwitValue::Object(child_obj) = value {
-                        self.register_object(child_path_id, child_obj, dictionary);
-                    }
-                    entries = rest;
+        while let Some((key_id, child)) = next_dynamic_entry(&mut entries, doc_nodes) {
+            let child_path_id = self.intern_child(parent_path_id, key_id, dictionary);
+            match child {
+                DynamicChild::Value(QuickwitValue::Object(child_obj)) => {
+                    self.register_object(child_path_id, child_obj, dictionary);
                 }
-                DynamicEntry::PartialObject {
-                    key_id,
-                    subtree_len,
-                } => {
-                    let child_path_id = self.intern_child(parent_path_id, key_id, dictionary);
-                    let len = subtree_len as usize;
-                    self.register_dynamic_entries(
-                        child_path_id,
-                        &rest[..len],
-                        doc_nodes,
-                        dictionary,
-                    );
-                    entries = &rest[len..];
+                DynamicChild::Value(_) => {}
+                DynamicChild::Partial(children) => {
+                    self.register_dynamic_entries(child_path_id, children, doc_nodes, dictionary);
                 }
             }
         }

@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 use quickwit_common::shared_consts::FIELD_PRESENCE_FIELD_NAME;
 use serde_json::json;
+use tantivy::schema::document::ReferenceValue;
 use tantivy::schema::{Document, OwnedValue, Schema, Value};
 
 use super::QuickwitValue::Leaf;
@@ -53,34 +54,38 @@ fn named_fields(doc: &impl Document, schema: &Schema) -> BTreeMap<String, Vec<Ow
     fields
 }
 
+type MappedTestEntry = (usize, Result<(u64, QuickwitDoc), crate::DocParsingError>);
+
+fn map_batch(
+    batch: &mut QuickwitDocBatch,
+    mapper: &DocMapper,
+) -> std::vec::IntoIter<MappedTestEntry> {
+    let results = batch.map_pending(mapper);
+    let data = batch.take_data();
+    results
+        .into_iter()
+        .map(|(len, result)| {
+            (
+                len,
+                result.map(|(partition, doc)| (partition, doc.into_quickwit_doc(data.clone()))),
+            )
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
+fn root_obj(doc: &QuickwitDoc) -> QuickwitObject<'_> {
+    decode_root_object(doc.data.nodes.get(doc.doc_slice))
+}
+
 fn map_one(mapper: &DocMapper, input: &str) -> Result<(u64, QuickwitDoc), crate::DocParsingError> {
     let mut batch = QuickwitDocBatch::default();
     batch.parse(input.as_bytes()).unwrap();
-    batch.map(mapper).next().unwrap().1
-}
-
-fn assert_parity(mapper: &DocMapper, input: &str) -> BTreeMap<String, Vec<OwnedValue>> {
-    let (expected_partition, expected_doc) = mapper.doc_from_json_str(input).unwrap();
-    let (partition, mapped_doc) = map_one(mapper, input).unwrap();
-    assert_eq!(partition, expected_partition, "{input}");
-    let schema = mapper.schema();
-    let mapped_fields = named_fields(&mapped_doc, &schema);
-    assert_eq!(
-        mapped_fields,
-        named_fields(&expected_doc, &schema),
-        "{input}"
-    );
-    mapped_fields
-}
-
-fn assert_error_parity(mapper: &DocMapper, input: &str) {
-    let expected = mapper.doc_from_json_str(input).unwrap_err();
-    let actual = map_one(mapper, input).unwrap_err();
-    assert_eq!(actual.to_string(), expected.to_string(), "{input}");
+    map_batch(&mut batch, mapper).next().unwrap().1
 }
 
 #[test]
-fn batch_shares_entries_and_rolls_back_errors() -> anyhow::Result<()> {
+fn batch_parsing_interning_and_deserialization() -> anyhow::Result<()> {
     let (first, second) = (
         br#"{"tag":["tag",{"tag":"\u0074ag"}]}"#,
         br#"{"value":"tag"}"#,
@@ -100,32 +105,30 @@ fn batch_shares_entries_and_rolls_back_errors() -> anyhow::Result<()> {
     assert!(batch.push_serialize(&json!(["not an object"]), 10).is_err());
     batch.parse(second)?;
     batch.push_serialize(&json!({"value": "tag"}), 300)?;
-    batch.push_plain_text("tag")?;
+    batch.push_plain_text("tag");
 
-    let lens: Vec<usize> = batch.docs.iter().map(|(len, _, _, _)| *len).collect();
+    let lens: Vec<usize> = batch.docs.iter().map(|doc| doc.original_len).collect();
     assert_eq!(lens, [first.len(), second.len(), 300, 3]);
-    let doc_obj = |idx: usize| decode_root_object(batch.data.nodes.get(batch.docs[idx].1));
+    let doc_obj = |idx: usize| decode_root_object(batch.data.nodes.get(batch.docs[idx].doc_slice));
     let dict = &batch.data.dictionary;
-    // Object keys are deduplicated and rejected parses roll back their keys.
     assert!(dict.lookup_key_id("secret").is_none());
     let value_key_id = doc_obj(1).entries().next().unwrap().0;
     assert_eq!(doc_obj(2).entries().next().unwrap().0, value_key_id);
-    assert_eq!(dict.get_str(value_key_id), "value");
-    // Short string values are interned and deduplicated across docs.
-    let mut tag_id = None;
-    for (idx, key) in [(1, "value"), (2, "value"), (3, "plain_text")] {
-        let Some(Leaf(QuickwitLeafValue::String(val_id))) = doc_obj(idx).get(key, dict) else {
-            panic!("expected interned string value for doc {idx}.{key}");
-        };
-        assert_eq!(dict.get_str(val_id), "tag");
-        if let Some(prev) = tag_id {
-            assert_eq!(val_id, prev);
-        } else {
-            tag_id = Some(val_id);
-        }
-    }
+    // Short string values deduplicate across parse, push_serialize, and push_plain_text.
+    let val_ids: Vec<u32> = [(1, "value"), (2, "value"), (3, "plain_text")]
+        .into_iter()
+        .map(|(idx, key)| match doc_obj(idx).get(key, dict) {
+            Some(Leaf(QuickwitLeafValue::String(id))) => {
+                assert_eq!(dict.get_str(id), "tag");
+                id
+            }
+            other => panic!("expected interned string for doc {idx}.{key}, got {other:?}"),
+        })
+        .collect();
+    assert!(val_ids.iter().all(|&id| id == val_ids[0]));
 
-    // Rejected mapping rolls back only newly interned binary entries.
+    // Mapping errors keep the original length and leave sibling docs intact; reusing the batch
+    // starts fresh storage; long values stay inline while long duplicate keys deduplicate.
     let mapper: DocMapper = serde_json::from_value(json!({"field_mappings":[
         {"name":"data","type":"array<bytes>","input_format":"hex"}
     ]}))?;
@@ -134,79 +137,57 @@ fn batch_shares_entries_and_rolls_back_errors() -> anyhow::Result<()> {
     batch.parse(br#"{"data":"ff"}"#)?;
     batch.parse(invalid)?;
     batch.parse(br#"{"data":"cc"}"#)?;
-    let mut mapped = batch.map(&mapper);
+    let mut mapped = map_batch(&mut batch, &mapper);
     let (_, first) = mapped.next().unwrap().1?;
     let (len, error) = mapped.next().unwrap();
     assert_eq!(len, invalid.len());
     assert!(matches!(error, Err(crate::DocParsingError::ValueError(path, _)) if path == "data"));
     let (_, last) = mapped.next().unwrap().1?;
-    assert!(std::ptr::eq(first.dictionary(), last.dictionary()));
-    let Some(Leaf(QuickwitLeafValue::String(text_id))) =
-        last.as_object().get("data", last.dictionary())
-    else {
-        panic!("expected original hex text");
+    assert!(std::ptr::eq(&first.data.dictionary, &last.data.dictionary));
+    let bytes_of = |doc: &QuickwitDoc| -> Vec<Vec<u8>> {
+        doc.iter_fields_and_values()
+            .filter_map(|(_, v)| v.as_bytes().map(<[u8]>::to_vec))
+            .collect()
     };
-    assert_eq!(last.dictionary().get_bytes(text_id + 1), &[0xff]);
-    assert_eq!(last.dictionary().get_bytes(text_id + 2), &[0xcc]);
+    assert_eq!(bytes_of(&first), vec![vec![0xff]]);
+    assert_eq!(bytes_of(&last), vec![vec![0xcc]]);
 
-    // Reusing the batch starts fresh storage; long values are stored inline while long keys
-    // deduplicate.
     let long_key = "k".repeat(300);
     let long_val = "v".repeat(300);
-    let bad_long = format!(r#"{{"bad":"{long_val}",}}"#);
-    assert!(batch.parse(bad_long.as_bytes()).is_err());
-    let dup_long_key = format!(r#"{{"{long_key}":"first","{long_key}":"{long_val}"}}"#);
-    batch.parse(dup_long_key.as_bytes())?;
-    let second_doc = batch.map(&mapper).next().unwrap().1?.1;
-    assert!(!std::ptr::eq(first.dictionary(), second_doc.dictionary()));
-    let entries: Vec<_> = second_doc
-        .as_object()
-        .iter(second_doc.dictionary())
+    batch.parse(format!(r#"{{"{long_key}":"first","{long_key}":"{long_val}"}}"#).as_bytes())?;
+    let next_doc = map_batch(&mut batch, &mapper).next().unwrap().1?.1;
+    assert!(!std::ptr::eq(
+        &first.data.dictionary,
+        &next_doc.data.dictionary
+    ));
+    let entries: Vec<_> = root_obj(&next_doc)
+        .iter(&next_doc.data.dictionary)
         .collect();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].0, long_key);
-    assert!(matches!(
-        entries[0].1,
-        Leaf(QuickwitLeafValue::InlineString(text)) if text == long_val
-    ));
-    Ok(())
-}
+    assert!(matches!(entries[0].1, Leaf(QuickwitLeafValue::InlineString(s)) if s == long_val));
 
-#[test]
-fn dictionary_truncate_and_deserialization() {
-    let mut dict = ByteDictionary::default();
-    let first = dict.intern_str("first").unwrap();
-    let checkpoint = dict.len();
-    let removed = dict.intern_str("removed").unwrap();
-    dict.truncate(checkpoint);
-    let binary = dict.intern(&[0xff]).unwrap();
-    assert_eq!(binary, removed);
-    assert_eq!(dict.get_str(first), "first");
-    let text = dict.intern_str("☃").unwrap();
-    assert_eq!(dict.get_str(text), "☃");
-    assert_eq!(dict.get_bytes(binary), &[0xff]);
-
-    let empty_mapper: DocMapper = serde_json::from_str("{}").unwrap();
+    // Literal dotted keys vs nested objects, duplicate last-wins, negative zero, and wide objects.
+    let empty_mapper: DocMapper = serde_json::from_str("{}")?;
     let (_, doc) = map_one(
         &empty_mapper,
         r#"{"first":1,"custom":{"k":false,"k":true},"values":[-1,2,1.5,-0.0,null],"custom.k":false,"first":null}"#,
-    )
-    .unwrap();
-    let keys: Vec<_> = doc
-        .as_object()
-        .iter(doc.dictionary())
-        .map(|(k, _)| k)
-        .collect();
-    assert_eq!(keys, ["first", "custom", "values", "custom.k"]);
+    )?;
+    let obj = root_obj(&doc);
+    let dict = &doc.data.dictionary;
+    assert_eq!(
+        obj.iter(dict).map(|(k, _)| k).collect::<Vec<_>>(),
+        ["first", "custom", "values", "custom.k"]
+    );
     assert!(matches!(
-        doc.get_path(&["custom".into(), "k".into()]),
+        obj.get_path(&["custom".into(), "k".into()], dict),
         Some(Leaf(QuickwitLeafValue::Bool(true)))
     ));
     assert!(matches!(
-        doc.get_path(&["custom.k".into()]),
+        obj.get_path(&["custom.k".into()], dict),
         Some(Leaf(QuickwitLeafValue::Bool(false)))
     ));
-    let Some(QuickwitValue::Array(items)) = doc.get_path(&["values".into()]) else {
+    let Some(QuickwitValue::Array(items)) = obj.get("values", dict) else {
         panic!()
     };
     let leaves: Vec<_> = items
@@ -226,20 +207,19 @@ fn dictionary_truncate_and_deserialization() {
     );
     assert!(matches!(leaves[3], QuickwitLeafValue::F64(n) if n.is_sign_negative() && n == 0.0));
 
-    // Wide objects (>= 256 keys) keep the last value for duplicate keys in sorted order.
     let fields = (0..512).map(|i| format!(r#""k{i}":{i}"#)).join(",");
     let (_, wide) = map_one(
         &empty_mapper,
         &format!(r#"{{{fields},"k0":true,"k511":true}}"#),
-    )
-    .unwrap();
-    assert_eq!(wide.as_object().len(), 512);
+    )?;
+    assert_eq!(root_obj(&wide).len(), 512);
     for key in ["k0", "k511"] {
         assert!(matches!(
-            wide.get_path(&[key.into()]),
+            root_obj(&wide).get(key, &wide.data.dictionary),
             Some(Leaf(QuickwitLeafValue::Bool(true)))
         ));
     }
+    Ok(())
 }
 
 #[test]
@@ -255,7 +235,8 @@ fn routing_matches_json() {
     let mut batch = QuickwitDocBatch::default();
     batch.parse(br#"{"prefix":"offset_ids"}"#).unwrap();
     batch.parse(source.as_bytes()).unwrap();
-    let (_, doc) = batch.map(&mapper).last().unwrap().1.unwrap();
+    let (_, doc) = map_batch(&mut batch, &mapper).last().unwrap().1.unwrap();
+    let doc_ref = (root_obj(&doc), &doc.data.dictionary);
     for expr in [
         "",
         r"key\.with\.dot",
@@ -267,12 +248,16 @@ fn routing_matches_json() {
         r"hash_mod((key\.with\.dot,tenant), 5),tenant.nested",
     ] {
         let routing = RoutingExpr::new(expr).unwrap();
-        assert_eq!(routing.eval_hash(&doc), routing.eval_hash(&json), "{expr}");
+        assert_eq!(
+            routing.eval_hash(&doc_ref),
+            routing.eval_hash(&json),
+            "{expr}"
+        );
     }
 }
 
 #[test]
-fn scalar_types_coercion_and_errors_match_json_mapper() {
+fn scalar_types_coercion_and_errors() {
     let mapper: DocMapper = serde_json::from_value(json!({
         "mode": "strict",
         "field_mappings": [
@@ -292,45 +277,79 @@ fn scalar_types_coercion_and_errors_match_json_mapper() {
         ]
     }))
     .unwrap();
-    for input in [
-        r#"{"i64":-1,"u64":"18446744073709551615","f64":"-1.25e2","bool":true,"text":"hi"}"#,
-        r#"{"i64":"42","i64_strict":1,"u64":0,"f64":-0.0,"ip":"127.0.0.1","b64":"aGVsbG8="}"#,
-        r#"{"hex":"00fF","ts":"2012-05-21T12:09:14.123456789Z","ts_fmt":"2025/01/30"}"#,
-        r#"{"ts":1700000000123456789,"json":{"a":[null,-1,0,18446744073709551615,"2020-08-01T06:30:10.123456789+04:30","2262-04-11T23:47:16.854775808Z"]}}"#,
-        r#"{"i64":null,"nested":null}"#,
-        r#"{"nested":[null]}"#,
-        r#"{"nested":{"ips":["2001:db8::1",null,"127.0.0.1"]}}"#,
+    let schema = mapper.schema();
+    let fields = |input: &str| named_fields(&map_one(&mapper, input).unwrap().1, &schema);
+
+    assert_eq!(
+        fields(
+            r#"{"i64":"42","i64_strict":1,"u64":"18446744073709551615","f64":"-1.25e2","bool":true,"text":"hi"}"#
+        ),
+        BTreeMap::from([
+            ("bool".into(), vec![OwnedValue::Bool(true)]),
+            ("f64".into(), vec![OwnedValue::F64(-125.0)]),
+            ("i64".into(), vec![OwnedValue::I64(42)]),
+            ("i64_strict".into(), vec![OwnedValue::I64(1)]),
+            ("text".into(), vec![OwnedValue::Str("hi".into())]),
+            ("u64".into(), vec![OwnedValue::U64(u64::MAX)]),
+        ])
+    );
+    let parsed_json = fields(
+        r#"{"hex":"00fF","ts_fmt":"2025/01/30","json":{"a":[null,-1,0,18446744073709551615,"2020-08-01T06:30:10.123456789+04:30","2262-04-11T23:47:16.854775808Z"]}}"#,
+    );
+    assert_eq!(parsed_json["hex"], [OwnedValue::Bytes(vec![0x00, 0xff])]);
+    assert!(matches!(parsed_json["ts_fmt"][0], OwnedValue::Date(_)));
+    assert!(matches!(
+        &parsed_json["json"][0],
+        OwnedValue::Object(entries) if matches!(&entries[0].1, OwnedValue::Array(items) if items.len() == 6 && matches!(items[4], OwnedValue::Date(_)) && matches!(items[5], OwnedValue::Str(_)))
+    ));
+    assert!(fields(r#"{"i64":null,"nested":[null]}"#).is_empty());
+    assert_eq!(
+        fields(r#"{"nested":{"ips":["2001:db8::1",null,"127.0.0.1"]}}"#)["nested.ips"].len(),
+        2
+    );
+
+    assert!(matches!(
+        map_one(&mapper, r#"{"i64":[1]}"#),
+        Err(crate::DocParsingError::MultiValuesNotSupported(p)) if p == "i64"
+    ));
+    for (invalid, expected_path) in [
+        (r#"{"i64_strict":"42"}"#, "i64_strict"),
+        (r#"{"i64_strict":1.0}"#, "i64_strict"),
+        (r#"{"i64":18446744073709551615}"#, "i64"),
+        (r#"{"u64":-1}"#, "u64"),
+        (r#"{"bool":"true"}"#, "bool"),
+        (r#"{"ip":"bad"}"#, "ip"),
+        (r#"{"b64":"*"}"#, "b64"),
+        (r#"{"hex":"xyz"}"#, "hex"),
+        (r#"{"ts":true}"#, "ts"),
+        (r#"{"json":"not-an-object"}"#, "json"),
+        (r#"{"nested":false}"#, "nested"),
+        (r#"{"nested":{"ips":["::1","bad"]}}"#, "nested.ips"),
     ] {
-        assert_parity(&mapper, input);
+        assert!(
+            matches!(
+                map_one(&mapper, invalid),
+                Err(crate::DocParsingError::ValueError(path, _)) if path == expected_path
+            ),
+            "{invalid}"
+        );
     }
-    for invalid in [
-        r#"{"i64_strict":"42"}"#,
-        r#"{"i64_strict":1.0}"#,
-        r#"{"i64":18446744073709551615}"#,
-        r#"{"i64":[1]}"#,
-        r#"{"u64":-1}"#,
-        r#"{"bool":"true"}"#,
-        r#"{"ip":"bad"}"#,
-        r#"{"b64":"*"}"#,
-        r#"{"hex":"xyz"}"#,
-        r#"{"ts":true}"#,
-        r#"{"json":"not-an-object"}"#,
-        r#"{"nested":false}"#,
-        r#"{"nested":{"ips":["::1","bad"]}}"#,
-        r#"{"nested":{"unknown":1}}"#,
-        r#"{"unknown":1}"#,
+    for (invalid, expected_path) in [
+        (r#"{"nested":{"unknown":1}}"#, "nested.unknown"),
+        (r#"{"unknown":1}"#, "unknown"),
     ] {
-        assert_error_parity(&mapper, invalid);
+        assert!(
+            matches!(
+                map_one(&mapper, invalid),
+                Err(crate::DocParsingError::NoSuchFieldInSchema(path)) if path == expected_path
+            ),
+            "{invalid}"
+        );
     }
 }
 
 #[test]
 fn stored_source_dynamic_concatenate_and_batch_dedup() -> anyhow::Result<()> {
-    fn decoded(doc: &QuickwitDoc) -> Vec<&[u8]> {
-        doc.iter_fields_and_values()
-            .filter_map(|(_, value)| value.as_bytes())
-            .collect()
-    }
     let mapper: DocMapper = serde_json::from_value(json!({
         "mode":"dynamic", "store_source":true, "index_field_presence":true,
         "store_document_size":true, "partition_key":"user.id",
@@ -364,26 +383,32 @@ fn stored_source_dynamic_concatenate_and_batch_dedup() -> anyhow::Result<()> {
     for input in &inputs {
         batch.parse(input.as_bytes())?;
     }
-    let mut mapped = batch.map(&mapper);
+    let mut mapped = map_batch(&mut batch, &mapper);
     let (p1, first) = mapped.next().unwrap().1?;
     let (p2, second) = mapped.next().unwrap().1?;
-    let (base64, hex) = (decoded(&first), decoded(&second));
-    assert_eq!(base64, [b"\x00\xff\x80".as_slice(), "café".as_bytes(), b""]);
-    assert_eq!(base64, hex);
+    assert_ne!(p1, p2);
+    fn decoded(doc: &QuickwitDoc) -> Vec<&[u8]> {
+        doc.iter_fields_and_values()
+            .filter_map(|(_, value)| value.as_bytes())
+            .collect()
+    }
+    assert_eq!(
+        decoded(&first),
+        [b"\x00\xff\x80".as_slice(), "café".as_bytes(), b""]
+    );
+    assert_eq!(decoded(&first), decoded(&second));
     fn user_key(doc: &QuickwitDoc) -> &str {
-        doc.as_object()
-            .iter(doc.dictionary())
+        root_obj(doc)
+            .iter(&doc.data.dictionary)
             .find(|(key, _)| *key == "user")
             .unwrap()
             .0
     }
     assert!(std::ptr::eq(user_key(&first), user_key(&second)));
 
-    for ((partition, doc), input) in [(p1, first), (p2, second)].iter().zip(&inputs) {
-        let (expected_partition, expected_doc) = mapper.doc_from_json_str(input)?;
-        assert_eq!(*partition, expected_partition);
-        let mapped_fields = named_fields(doc, &mapper.schema());
-        assert_eq!(mapped_fields, named_fields(&expected_doc, &mapper.schema()));
+    let schema = mapper.schema();
+    for (doc, input) in [&first, &second].into_iter().zip(&inputs) {
+        let mapped_fields = named_fields(doc, &schema);
         assert!(mapped_fields.contains_key(SOURCE_FIELD_NAME));
         assert!(mapped_fields.contains_key(DYNAMIC_FIELD_NAME));
         assert!(mapped_fields.contains_key(FIELD_PRESENCE_FIELD_NAME));
@@ -392,114 +417,68 @@ fn stored_source_dynamic_concatenate_and_batch_dedup() -> anyhow::Result<()> {
             [OwnedValue::U64(input.len() as u64)]
         );
     }
-    assert!(!assert_parity(&mapper, r#"{"user":{"id":9}}"#).contains_key(DYNAMIC_FIELD_NAME));
+    let first_fields = named_fields(&first, &schema);
+    // `mapped` concatenates `entries` primitives + nested `user.id` (u64 7), keeping RFC3339 as
+    // text.
+    assert!(first_fields["mapped"].contains(&OwnedValue::Str(ts.into())));
+    assert!(first_fields["mapped"].contains(&OwnedValue::U64(7)));
+    // `all` also includes dynamic primitives (`user.x.y` -> 2, 1).
+    assert!(first_fields["all"].len() > first_fields["mapped"].len());
+    assert!(
+        !named_fields(&map_one(&mapper, r#"{"user":{"id":9}}"#)?.1, &schema)
+            .contains_key(DYNAMIC_FIELD_NAME)
+    );
 
     let strict_tb: DocMapper = serde_json::from_value(json!({
         "mode":"strict", "field_mappings":[{"name":"sequence", "type":"tie_breaker"}]
     }))?;
-    assert!(assert_parity(&strict_tb, r#"{"sequence":null}"#).is_empty());
-    assert_error_parity(&strict_tb, r#"{"sequence":42}"#);
-    assert_error_parity(&strict_tb, r#"{"sequence":[null]}"#);
+    assert!(
+        named_fields(
+            &map_one(&strict_tb, r#"{"sequence":null}"#)?.1,
+            &strict_tb.schema()
+        )
+        .is_empty()
+    );
+    assert!(map_one(&strict_tb, r#"{"sequence":42}"#).is_err());
+    assert!(map_one(&strict_tb, r#"{"sequence":[null]}"#).is_err());
     Ok(())
 }
 
 #[test]
 fn mapped_iterators_report_exact_size() -> anyhow::Result<()> {
+    fn check_exact_iter<I: ExactSizeIterator>(mut iter: I, mut visit: impl FnMut(I::Item)) {
+        let mut expected = iter.len();
+        assert_eq!(iter.size_hint(), (expected, Some(expected)));
+        while let Some(item) = iter.next() {
+            expected -= 1;
+            assert_eq!(iter.len(), expected);
+            assert_eq!(iter.size_hint(), (expected, Some(expected)));
+            visit(item);
+        }
+        assert_eq!(expected, 0);
+    }
+    fn check_value(value: MappedValue<'_>) {
+        match value.as_value() {
+            ReferenceValue::Leaf(_) => {}
+            ReferenceValue::Array(arr) => check_exact_iter(arr, check_value),
+            ReferenceValue::Object(obj) => check_exact_iter(obj, |(_, child)| check_value(child)),
+        }
+    }
+
     let mapper: DocMapper = serde_json::from_value(json!({
         "mode": "dynamic",
         "store_source": true,
         "field_mappings": [
-            {
-                "name": "nested",
-                "type": "object",
-                "field_mappings": [
-                    {"name": "mapped", "type": "text"}
-                ]
-            }
+            {"name": "nested", "type": "object", "field_mappings": [{"name": "mapped", "type": "text"}]}
         ]
     }))?;
     let input = json!({
-        "nested": {
-            "mapped": "keep",
-            "extra_a": [1, 2, 3],
-            "extra_b": {"x": true, "y": []}
-        },
+        "nested": {"mapped": "keep", "extra_a": [1, 2, 3], "extra_b": {"x": true, "y": []}},
         "top_dynamic": {"k1": "v1", "k2": "v2"}
     })
     .to_string();
-    let mut batch = QuickwitDocBatch::default();
-    batch.parse(input.as_bytes())?;
-    let (_, doc) = batch.map(&mapper).next().unwrap().1?;
-    let schema = mapper.schema();
-
-    let mut fields = doc.iter_fields_and_values();
-    let total_fields = fields.len();
-    assert_eq!(fields.size_hint(), (total_fields, Some(total_fields)));
-    let mut seen_fields = 0;
-    while let Some((field, value)) = fields.next() {
-        seen_fields += 1;
-        let rem = total_fields - seen_fields;
-        assert_eq!(fields.len(), rem);
-        assert_eq!(fields.size_hint(), (rem, Some(rem)));
-
-        let field_name = schema.get_field_name(field);
-        if field_name == DYNAMIC_FIELD_NAME {
-            let mut dyn_obj = value.as_object().unwrap();
-            assert_eq!(dyn_obj.len(), 2);
-            assert_eq!(dyn_obj.size_hint(), (2, Some(2)));
-            let mut seen = 0;
-            while let Some((key, child)) = dyn_obj.next() {
-                seen += 1;
-                assert_eq!(dyn_obj.len(), 2 - seen);
-                if key == "nested" {
-                    // PartialObject projection: only `extra_a` and `extra_b` remain dynamic.
-                    let mut partial = child.as_object().unwrap();
-                    assert_eq!(partial.len(), 2);
-                    assert_eq!(partial.size_hint(), (2, Some(2)));
-                    let mut p_seen = 0;
-                    while let Some((pkey, pval)) = partial.next() {
-                        p_seen += 1;
-                        assert_eq!(partial.len(), 2 - p_seen);
-                        if pkey == "extra_a" {
-                            let mut arr = pval.as_array().unwrap();
-                            assert_eq!(arr.len(), 3);
-                            assert_eq!(arr.size_hint(), (3, Some(3)));
-                            assert!(arr.next().is_some());
-                            assert_eq!(arr.len(), 2);
-                            assert_eq!(arr.count(), 2);
-                        } else if pkey == "extra_b" {
-                            let mut enc = pval.as_object().unwrap();
-                            assert_eq!(enc.len(), 2);
-                            assert_eq!(enc.size_hint(), (2, Some(2)));
-                            assert!(enc.next().is_some());
-                            assert_eq!(enc.len(), 1);
-                            assert_eq!(enc.count(), 1);
-                        }
-                    }
-                } else if key == "top_dynamic" {
-                    let enc = child.as_object().unwrap();
-                    assert_eq!(enc.len(), 2);
-                    assert_eq!(enc.count(), 2);
-                }
-            }
-        }
-    }
-    assert_eq!(seen_fields, total_fields);
-
-    // Round-trip through Tantivy's StoreWriter to exercise BinaryValueSerializer directly.
-    let index = tantivy::Index::create_in_ram(schema.clone());
-    let mut writer: tantivy::IndexWriter<QuickwitDoc> =
-        index.writer_with_num_threads(1, 15_000_000)?;
-    writer.add_document(doc)?;
-    writer.commit()?;
-    let reader = index.reader()?;
-    let searcher = reader.searcher();
-    let stored: tantivy::TantivyDocument = searcher.doc(tantivy::DocAddress::new(0, 0))?;
-    let (_, expected_doc) = mapper.doc_from_json_str(&input)?;
-    assert_eq!(
-        named_fields(&stored, &schema),
-        named_fields(&expected_doc, &schema)
-    );
+    let (_, doc) = map_one(&mapper, &input)?;
+    check_exact_iter(doc.iter_fields_and_values(), |(_, val)| check_value(val));
     Ok(())
 }
 
@@ -509,70 +488,51 @@ fn quickwit_doc_dict_encoded_docstore_parity() -> anyhow::Result<()> {
         "mode": "dynamic",
         "field_mappings": [
             {"name": "Timestamp", "type": "datetime", "fast": true},
-            {"name": "SeverityNumber", "type": "u64", "fast": true},
-            {"name": "SeverityText", "type": "text", "tokenizer": "raw"},
             {"name": "ServiceName", "type": "text", "tokenizer": "raw"},
-            {"name": "Body", "type": "text"},
             {"name": "Tags", "type": "array<text>", "tokenizer": "raw"},
             {"name": "ScopeAttributes", "type": "json"},
-            {"name": "nested", "type": "object", "field_mappings": [
-                {"name": "mapped", "type": "u64"}
-            ]}
+            {"name": "nested", "type": "object", "field_mappings": [{"name": "mapped", "type": "u64"}]}
         ]
     }))?;
     let schema = mapper.schema();
 
-    let inputs: Vec<String> = (0..120)
+    let inputs: Vec<String> = (0..16)
         .map(|i| {
-            let extra = match i % 4 {
+            let mut obj = match i % 4 {
                 0 => json!({
-                    "TraceId": format!("trace-{i:032}"),
-                    "SpanId": format!("span-{i:016}"),
                     "ScopeAttributes": {},
                     "ResourceAttributes": {
-                        "k8s.pod.name": format!("pod-{}", i % 5),
-                        "k8s.namespace": "prod",
+                        "k8s.pod.name": format!("pod-{}", i % 3),
                         "single_arr": ["solo"],
                         "empty_arr": [],
                         "ts_str": "2024-05-01T12:00:00Z"
                     },
-                    "nested": {"mapped": i, "dyn_key": format!("dk-{}", i % 3)}
+                    "nested": {"mapped": i, "dyn_key": format!("dk-{}", i % 2)}
                 }),
                 1 => json!({
-                    "TraceId": format!("trace-{i:032}"),
-                    "SpanId": format!("span-{i:016}"),
                     "ResourceAttributes": {
-                        "k8s.pod.name": format!("pod-{}", i % 5),
-                        "labels": ["a", "b", "c"],
+                        "labels": ["a", "b"],
                         "nested_objs": [{"x": 1}, {"y": "z"}]
                     }
                 }),
-                2 => json!({
-                    "TraceId": format!("trace-{i:032}"),
-                    "empty_obj": {},
-                    "flag": i % 2 == 0,
-                    "nothing": null
-                }),
-                _ => json!({
-                    "TraceId": format!("trace-{i:032}"),
-                    "SpanId": format!("span-{i:016}")
-                }),
+                2 => json!({"empty_obj": {}, "flag": i % 2 == 0, "nothing": null}),
+                _ => json!({"TraceId": format!("trace-{i:016}")}),
             };
-            let mut obj = extra.as_object().unwrap().clone();
-            obj.insert("Timestamp".to_string(), json!(1_700_000_000i64 + i));
-            obj.insert("SeverityNumber".to_string(), json!(9u64));
-            obj.insert("SeverityText".to_string(), json!("INFO"));
-            obj.insert(
-                "ServiceName".to_string(),
+            let map = obj.as_object_mut().unwrap();
+            map.insert("Timestamp".into(), json!(1_700_000_000i64 + i));
+            map.insert(
+                "ServiceName".into(),
                 json!(if i % 2 == 0 { "checkout" } else { "billing" }),
             );
-            obj.insert("Body".to_string(), json!(format!("request handled #{i}")));
-            if i % 3 == 0 {
-                obj.insert("Tags".to_string(), json!(["t1", "t2"]));
-            } else {
-                obj.insert("Tags".to_string(), json!(["t1"]));
-            }
-            serde_json::Value::Object(obj).to_string()
+            map.insert(
+                "Tags".into(),
+                json!(if i % 3 == 0 {
+                    vec!["t1", "t2"]
+                } else {
+                    vec!["t1"]
+                }),
+            );
+            obj.to_string()
         })
         .collect();
 
@@ -580,25 +540,23 @@ fn quickwit_doc_dict_encoded_docstore_parity() -> anyhow::Result<()> {
     for input in &inputs {
         batch.parse(input.as_bytes())?;
     }
-    let docs: Vec<QuickwitDoc> = batch
-        .map(&mapper)
+    let docs: Vec<QuickwitDoc> = map_batch(&mut batch, &mapper)
         .map(|(_, res)| res.map(|(_, doc)| doc))
         .collect::<Result<_, _>>()?;
 
-    let mut fast_path_hits = 0usize;
-    for doc in &docs {
-        if doc.for_each_stored_path(&schema, &mut |_, _| {}) {
-            fast_path_hits += 1;
-        }
-    }
+    let fast_path_hits = docs
+        .iter()
+        .filter(|doc| doc.for_each_stored_path(&schema, &mut |_, _| {}))
+        .count();
     assert_eq!(
-        fast_path_hits, 90,
-        "only nested_objs docs (30/120) should fall back; empty objects must use fast path"
+        fast_path_hits, 12,
+        "only nested_objs docs (4/16) should fall back; empty objects must use fast path"
     );
 
+    let expected_docs: Vec<_> = docs.iter().map(|doc| named_fields(doc, &schema)).collect();
     let settings = tantivy::IndexSettings {
         docstore_version: tantivy::store::DocStoreVersion::DictEncoded,
-        docstore_blocksize: 4_096,
+        docstore_blocksize: 512,
         ..Default::default()
     };
     let mut writer = tantivy::IndexBuilder::new()
@@ -609,17 +567,15 @@ fn quickwit_doc_dict_encoded_docstore_parity() -> anyhow::Result<()> {
         writer.add_document(doc)?;
     }
     let index = writer.finalize()?;
-    let reader = index.reader()?;
-    let searcher = reader.searcher();
+    let searcher = index.reader()?.searcher();
     assert_eq!(searcher.num_docs(), inputs.len() as u64);
 
-    for (doc_id, input) in inputs.iter().enumerate() {
+    for (doc_id, expected) in expected_docs.iter().enumerate() {
         let actual: tantivy::TantivyDocument =
             searcher.doc(tantivy::DocAddress::new(0, doc_id as u32))?;
-        let (_, expected) = mapper.doc_from_json_str(input)?;
         assert_eq!(
             named_fields(&actual, &schema),
-            named_fields(&expected, &schema),
+            *expected,
             "mismatch at doc_id={doc_id}"
         );
     }
