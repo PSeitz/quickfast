@@ -9,80 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  build-lambda:
-    name: Build Lambda ARM64
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-      actions: write
-    outputs:
-      artifact-name: ${{ steps.set-artifact-name.outputs.name }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Extract asset version and Rust toolchain
-        id: meta
-        run: |
-          echo "ASSET_VERSION=${GITHUB_REF/refs\/tags\//}" >> $GITHUB_ENV
-          RUST_CHANNEL=$(sed -n 's/^channel = "\(.*\)"/\1/p' quickwit/rust-toolchain.toml)
-          echo "rust_channel=$RUST_CHANNEL" >> $GITHUB_OUTPUT
-          echo "RUSTUP_TOOLCHAIN=$RUST_CHANNEL" >> $GITHUB_ENV
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: ${{ steps.meta.outputs.rust_channel }}
-          targets: aarch64-unknown-linux-gnu
-
-      - name: Setup Cargo cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: "./quickwit -> target"
-          shared-key: "lambda-arm64-release"
-          cache-on-failure: true
-
-      - name: Install cross
-        uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68
-        with:
-          tool: cross
-
-      - name: Retrieve and export commit date, hash, and tags
-        run: |
-          echo "QW_COMMIT_DATE=$(TZ=UTC0 git log -1 --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ)" >> $GITHUB_ENV
-          echo "QW_COMMIT_HASH=$(git rev-parse HEAD)" >> $GITHUB_ENV
-          echo "QW_COMMIT_TAGS=$(git tag --points-at HEAD | tr '\n' ',')" >> $GITHUB_ENV
-
-      - name: Build Lambda binary
-        run: cross build --release --features lambda-release --target aarch64-unknown-linux-gnu -p quickwit-lambda-server --bin quickwit-aws-lambda-leaf-search
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C target-cpu=neoverse-n1 --cfg tokio_unstable
-          QW_COMMIT_DATE: ${{ env.QW_COMMIT_DATE }}
-          QW_COMMIT_HASH: ${{ env.QW_COMMIT_HASH }}
-          QW_COMMIT_TAGS: ${{ env.QW_COMMIT_TAGS }}
-        working-directory: ./quickwit
-
-      - name: Create Lambda zip
-        run: |
-          cd quickwit/target/aarch64-unknown-linux-gnu/release
-          cp quickwit-aws-lambda-leaf-search bootstrap
-          zip quickwit-aws-lambda-${{ env.ASSET_VERSION }}-aarch64.zip bootstrap
-          mv quickwit-aws-lambda-${{ env.ASSET_VERSION }}-aarch64.zip ../../../../
-
-      - name: Set artifact name
-        id: set-artifact-name
-        run: echo "name=lambda-zip-${{ env.ASSET_VERSION }}" >> $GITHUB_OUTPUT
-
-      - name: Upload Lambda zip as workflow artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ steps.set-artifact-name.outputs.name }}
-          path: quickwit-aws-lambda-${{ env.ASSET_VERSION }}-aarch64.zip
-          retention-days: 3
-
   build-macos-binaries:
     name: Build ${{ matrix.target }}
     runs-on: macos-26
-    needs: [build-lambda]
     permissions:
       contents: write
       actions: write
@@ -94,13 +23,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Extract asset version
         run: echo "ASSET_VERSION=${GITHUB_REF/refs\/tags\//}" >> $GITHUB_ENV
-      - name: Download Lambda artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ needs.build-lambda.outputs.artifact-name }}
-          path: /tmp/lambda-artifact
-      - name: Set LAMBDA_ZIP_PATH
-        run: echo "LAMBDA_ZIP_PATH=$(ls /tmp/lambda-artifact/*.zip)" >> $GITHUB_ENV
       - uses: ./.github/actions/cargo-build-macos-binary
         with:
           target: ${{ matrix.target }}
@@ -113,7 +35,6 @@ jobs:
         target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
     name: Build ${{ matrix.target }}
     runs-on: ubuntu-24.04
-    needs: [build-lambda]
     permissions:
       contents: write
       actions: write
@@ -121,16 +42,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Extract asset version
         run: echo "ASSET_VERSION=${GITHUB_REF/refs\/tags\//}" >> $GITHUB_ENV
-      - name: Download Lambda artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ needs.build-lambda.outputs.artifact-name }}
-          # `cross` mounts the Rust workspace (`quickwit/`) at `/project` in the container.
-          path: ./quickwit/lambda-artifact
-      - name: Set LAMBDA_ZIP_PATH
-        run: |
-          ZIP=$(ls quickwit/lambda-artifact/*.zip)
-          echo "LAMBDA_ZIP_PATH=/project/lambda-artifact/$(basename "$ZIP")" >> "$GITHUB_ENV"
       - uses: ./.github/actions/cross-build-binary
         with:
           target: ${{ matrix.target }}
