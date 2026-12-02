@@ -25,6 +25,9 @@ use quickwit_common::net::find_available_tcp_port;
 use quickwit_common::test_utils::wait_for_server_ready;
 use quickwit_common::uri::Uri;
 use quickwit_config::service::QuickwitService;
+use quickwit_config::{
+    ChecksumAlgorithm, MetastoreConfigs, S3StorageConfig, StorageConfig, StorageConfigs,
+};
 use quickwit_metastore::{IndexMetadata, IndexMetadataResponseExt, MetastoreResolver};
 use quickwit_proto::metastore::{IndexMetadataRequest, MetastoreService, MetastoreServiceClient};
 use quickwit_proto::types::IndexId;
@@ -210,15 +213,36 @@ pub async fn create_test_env(
     }
 
     // TODO: refactor when we have a singleton storage resolver.
-    let metastore_uri = match storage_type {
-        TestStorageType::LocalFileSystem => {
-            Uri::from_str(&format!("file://{}", indexes_dir_path.display())).unwrap()
-        }
-        TestStorageType::S3 => Uri::for_test("s3://quickwit-integration-tests/indexes"),
-    };
-    let storage_resolver = StorageResolver::unconfigured();
+    let (metastore_uri, storage_resolver, metastore_resolver, extra_node_config) =
+        match storage_type {
+            TestStorageType::LocalFileSystem => (
+                Uri::from_str(&format!("file://{}", indexes_dir_path.display())).unwrap(),
+                StorageResolver::unconfigured(),
+                MetastoreResolver::unconfigured(),
+                "",
+            ),
+            TestStorageType::S3 => {
+                // Localstack rejects the checksum header + trailer emitted by the SDK on the
+                // default CRC32C path, so force MD5 for the S3 test environment.
+                let storage_configs =
+                    StorageConfigs::new(vec![StorageConfig::S3(S3StorageConfig {
+                        checksum_algorithm: ChecksumAlgorithm::Md5,
+                        ..Default::default()
+                    })]);
+                let storage_resolver = StorageResolver::configured(&storage_configs);
+                let metastore_resolver = MetastoreResolver::configured(
+                    storage_resolver.clone(),
+                    &MetastoreConfigs::default(),
+                );
+                (
+                    Uri::for_test("s3://quickwit-integration-tests/indexes"),
+                    storage_resolver,
+                    metastore_resolver,
+                    "    storage:\n        s3:\n            checksum_algorithm: md5\n",
+                )
+            }
+        };
     let storage = storage_resolver.resolve(&metastore_uri).await?;
-    let metastore_resolver = MetastoreResolver::unconfigured();
     let index_uri = metastore_uri.join(&index_id).unwrap();
     let index_config_path = resources_dir_path.join("index_config.yaml");
     fs::write(
@@ -248,7 +272,7 @@ pub async fn create_test_env(
     fs::write(
         &node_config_path,
         // A poor's man templating engine reloaded...
-        DEFAULT_QUICKWIT_CONFIG
+        format!("{DEFAULT_QUICKWIT_CONFIG}{extra_node_config}")
             .replace("#metastore_uri", metastore_uri.as_str())
             .replace("#data_dir", data_dir_path.to_str().unwrap())
             .replace("#rest_listen_port", &rest_listen_port.to_string())
