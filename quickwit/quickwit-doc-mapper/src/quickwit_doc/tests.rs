@@ -114,18 +114,15 @@ fn batch_parsing_interning_and_deserialization() -> anyhow::Result<()> {
     assert!(dict.lookup_key_id("secret").is_none());
     let value_key_id = doc_obj(1).entries().next().unwrap().0;
     assert_eq!(doc_obj(2).entries().next().unwrap().0, value_key_id);
-    // Short string values deduplicate across parse, push_serialize, and push_plain_text.
-    let val_ids: Vec<u32> = [(1, "value"), (2, "value"), (3, "plain_text")]
-        .into_iter()
-        .map(|(idx, key)| match doc_obj(idx).get(key, dict) {
-            Some(Leaf(QuickwitLeafValue::String(id))) => {
-                assert_eq!(dict.get_str(id), "tag");
-                id
-            }
-            other => panic!("expected interned string for doc {idx}.{key}, got {other:?}"),
-        })
-        .collect();
-    assert!(val_ids.iter().all(|&id| id == val_ids[0]));
+    for (idx, key) in [(1, "value"), (2, "value"), (3, "plain_text")] {
+        assert_eq!(
+            doc_obj(idx).get(key, dict).map(|v| match v {
+                Leaf(QuickwitLeafValue::Str(s)) => s,
+                other => panic!("expected string for doc {idx}.{key}, got {other:?}"),
+            }),
+            Some("tag")
+        );
+    }
 
     // Mapping errors keep the original length and leave sibling docs intact; reusing the batch
     // starts fresh storage; long values stay inline while long duplicate keys deduplicate.
@@ -165,7 +162,7 @@ fn batch_parsing_interning_and_deserialization() -> anyhow::Result<()> {
         .collect();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].0, long_key);
-    assert!(matches!(entries[0].1, Leaf(QuickwitLeafValue::InlineString(s)) if s == long_val));
+    assert!(matches!(entries[0].1, Leaf(QuickwitLeafValue::Str(s)) if s == long_val));
 
     // Literal dotted keys vs nested objects, duplicate last-wins, negative zero, and wide objects.
     let empty_mapper: DocMapper = serde_json::from_str("{}")?;

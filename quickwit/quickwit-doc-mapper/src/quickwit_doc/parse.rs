@@ -21,8 +21,8 @@ use simd_json::{Buffers, INPUT_PADDING, StaticNode, Tape, fill_tape_padded};
 
 use super::dictionary::SlabSlice;
 use super::{
-    ByteDictionary, MappedDoc, QuickwitDocData, TAG_ARRAY, TAG_F64, TAG_FALSE, TAG_I64,
-    TAG_INLINE_STRING, TAG_NULL, TAG_OBJECT, TAG_STRING, TAG_TRUE, TAG_U64, write_len_prefixed,
+    ByteDictionary, MappedDoc, QuickwitDocData, TAG_ARRAY, TAG_F64, TAG_FALSE, TAG_I64, TAG_NULL,
+    TAG_OBJECT, TAG_STRING, TAG_TRUE, TAG_U64, write_len_prefixed,
 };
 use crate::doc_mapper::Partition;
 use crate::{DocMapper, DocParsingError};
@@ -89,7 +89,8 @@ impl QuickwitDocBatch {
         let key = self.data.dictionary.intern_key("plain_text");
         let body_len_pos = begin_container(&mut self.node_scratch, TAG_OBJECT, 1);
         self.node_scratch.extend_from_slice(&key.to_le_bytes());
-        write_string(&mut self.data.dictionary, &mut self.node_scratch, text);
+        self.node_scratch.push(TAG_STRING);
+        write_len_prefixed(&mut self.node_scratch, text.as_bytes());
         finish_container(&mut self.node_scratch, body_len_pos);
         let hash = child_path_hash(0, key);
         let doc_slice = self.data.nodes.append(&self.node_scratch);
@@ -260,7 +261,8 @@ impl<'a> TapeEncoder<'a, '_> {
         match node {
             Node::String(text) => {
                 *cursor += 1;
-                write_string(self.dictionary, self.out, text);
+                self.out.push(TAG_STRING);
+                write_len_prefixed(self.out, text.as_bytes());
             }
             Node::Static(static_node) => {
                 *cursor += 1;
@@ -323,15 +325,4 @@ fn begin_container(out: &mut Vec<u8>, tag: u8, len: usize) -> usize {
 fn finish_container(out: &mut [u8], body_len_pos: usize) {
     let body_len = (out.len() - (body_len_pos + 4)) as u32;
     out[body_len_pos..body_len_pos + 4].copy_from_slice(&body_len.to_le_bytes());
-}
-
-#[inline]
-fn write_string(dictionary: &mut ByteDictionary, out: &mut Vec<u8>, text: &str) {
-    if let Some(id) = dictionary.try_intern_value_str(text) {
-        out.push(TAG_STRING);
-        out.extend_from_slice(&id.to_le_bytes());
-        return;
-    }
-    out.push(TAG_INLINE_STRING);
-    write_len_prefixed(out, text.as_bytes());
 }

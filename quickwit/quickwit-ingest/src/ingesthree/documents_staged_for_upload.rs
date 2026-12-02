@@ -18,7 +18,7 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use quickwit_proto::types::IndexUid;
 use ulid::Ulid;
 
@@ -121,10 +121,11 @@ impl CompressedBatch {
     }
 }
 
-/// Holds one decoded batch. Documents are slices of the decoded allocation.
+/// Holds one decoded batch. Documents are borrowed slices of the decoded buffer.
 #[derive(Default)]
 pub(super) struct DecodedBatch {
-    data: Bytes,
+    data: Vec<u8>,
+    offset: usize,
     pub(super) num_docs: u64,
 }
 
@@ -150,18 +151,24 @@ impl DecodedBatch {
             "batch decompressed size mismatch"
         );
         Ok(Self {
-            data: Bytes::from(data),
+            data,
+            offset: 0,
             num_docs,
         })
     }
 
-    pub(super) fn next_document(&mut self) -> Option<Bytes> {
+    #[inline]
+    pub(super) fn next_document(&mut self) -> Option<&[u8]> {
         if self.num_docs == 0 {
             return None;
         }
-        let len = self.data.get_u32_le() as usize;
+        let len = u32::from_le_bytes(self.data[self.offset..self.offset + 4].try_into().unwrap())
+            as usize;
+        let start = self.offset + 4;
+        let end = start + len;
+        self.offset = end;
         self.num_docs -= 1;
-        Some(self.data.split_to(len))
+        Some(&self.data[start..end])
     }
 }
 
@@ -275,11 +282,11 @@ impl<R: Read + Seek> DocumentFileReader<R> {
         })
     }
 
-    /// Returns the next document, or `None` at the end of the file.
+    /// Borrows the next document slice, or `None` at the end of the file.
     /// After an error, discard the reader and leave the input unfinished.
-    pub fn read_document(&mut self) -> anyhow::Result<Option<Bytes>> {
-        if let Some(document) = self.batch.next_document() {
-            return Ok(Some(document));
+    pub fn read_document_slice(&mut self) -> anyhow::Result<Option<&[u8]>> {
+        if self.batch.num_docs > 0 {
+            return Ok(self.batch.next_document());
         }
         if self.remaining_bytes == 0 {
             return Ok(None);
@@ -290,8 +297,15 @@ impl<R: Read + Seek> DocumentFileReader<R> {
             self.batch = DecodedBatch::decode(&payload)?;
             Ok(self.batch.next_document())
         } else {
-            Ok(Some(Bytes::from(payload)))
+            self.batch.data = payload;
+            self.batch.offset = 0;
+            Ok(Some(&self.batch.data))
         }
+    }
+
+    /// Returns the next document as `Bytes`, or `None` at the end of the file.
+    pub fn read_document(&mut self) -> anyhow::Result<Option<Bytes>> {
+        Ok(self.read_document_slice()?.map(Bytes::copy_from_slice))
     }
 }
 

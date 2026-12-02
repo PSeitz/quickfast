@@ -34,48 +34,38 @@ pub enum TokenType {
     Gap = 5,
 }
 
-#[inline]
-fn is_token_byte(byte: u8) -> bool {
-    byte >= 0x80
-        || byte.is_ascii_alphanumeric()
-        || matches!(byte, b'.' | b',' | b';' | b'\'' | b'_' | b':' | b'-')
-}
+const IS_TOKEN_BYTE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < 256 {
+        let byte = i as u8;
+        table[i] = byte >= 0x80
+            || byte.is_ascii_alphanumeric()
+            || matches!(byte, b'.' | b',' | b';' | b'\'' | b'_' | b':' | b'-');
+        i += 1;
+    }
+    table
+};
 
-/// Zero-allocation iterator over [`TokenType`] runs in a string.
-pub struct Tokenizer<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl Iterator for Tokenizer<'_> {
-    type Item = TokenType;
-
-    #[inline]
-    fn next(&mut self) -> Option<TokenType> {
-        let start = self.pos;
-        if start >= self.bytes.len() {
-            return None;
-        }
-        let run_is_token = is_token_byte(self.bytes[start]);
-        let mut pos = start + 1;
-        while pos < self.bytes.len() && is_token_byte(self.bytes[pos]) == run_is_token {
+/// Writes up to `max_tokens` [`TokenType`] tags for `input` into `out`.
+pub fn tokenize_into(input: &str, max_tokens: usize, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(max_tokens);
+    let bytes = input.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() && out.len() < max_tokens {
+        let start = pos;
+        let run_is_token = IS_TOKEN_BYTE[bytes[start] as usize];
+        pos += 1;
+        while pos < bytes.len() && IS_TOKEN_BYTE[bytes[pos] as usize] == run_is_token {
             pos += 1;
         }
-        self.pos = pos;
-        if run_is_token {
-            Some(classify(&self.bytes[start..pos]))
+        let token = if run_is_token {
+            classify(&bytes[start..pos])
         } else {
-            Some(TokenType::Gap)
-        }
-    }
-}
-
-/// Tokenizes `input`, yielding a lazy [`TokenType`] iterator.
-#[inline]
-pub fn tokenize(input: &str) -> Tokenizer<'_> {
-    Tokenizer {
-        bytes: input.as_bytes(),
-        pos: 0,
+            TokenType::Gap
+        };
+        out.push(token as u8);
     }
 }
 
@@ -151,17 +141,22 @@ fn is_ipv4(bytes: &[u8]) -> bool {
 #[test]
 fn test_tokenizer_classification() {
     use TokenType::*;
-    let tokens = |input: &str| -> Vec<TokenType> { tokenize(input).collect() };
+    let tokens = |input: &str| -> Vec<u8> {
+        let mut out = Vec::new();
+        tokenize_into(input, 50, &mut out);
+        out
+    };
+    let expected = |items: &[TokenType]| -> Vec<u8> { items.iter().map(|&t| t as u8).collect() };
 
     assert!(tokens("").is_empty());
-    assert_eq!(tokens(" \t\n "), vec![Gap]);
+    assert_eq!(tokens(" \t\n "), expected(&[Gap]));
     assert_eq!(
         tokens("user=日本語 ip=192.168.1.1!"),
-        vec![Word, Gap, Word, Gap, Word, Gap, IPv4, Gap]
+        expected(&[Word, Gap, Word, Gap, Word, Gap, IPv4, Gap])
     );
     assert_eq!(
         tokens("id=550e8400-e29b-41d4-a716-446655440000 n=3.14"),
-        vec![Word, Gap, Uuid, Gap, Word, Gap, Number]
+        expected(&[Word, Gap, Uuid, Gap, Word, Gap, Number])
     );
     for (text, expected) in [
         ("hello", Word),

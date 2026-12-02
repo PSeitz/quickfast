@@ -456,7 +456,7 @@ impl NumVal for f64 {
 
 #[derive(Clone, Default)]
 pub(crate) struct MappingNode {
-    pub branches: fnv::FnvHashMap<String, MappingTree>,
+    pub branches: rustc_hash::FxHashMap<String, MappingTree>,
     branches_order: Vec<String>,
 }
 

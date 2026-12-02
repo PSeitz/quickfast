@@ -17,6 +17,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use anyhow::ensure;
+#[cfg(test)]
 use bytes::Bytes;
 use quickwit_common::io::IoControls;
 use quickwit_common::metrics::{IN_FLIGHT_INDEX_WRITER, index_label};
@@ -39,6 +40,8 @@ use crate::models::{IndexedSplit, IndexedSplitBuilder, ProcessedDoc};
 use crate::{
     DocumentConverter, OTHER_PARTITION_ID, create_packaged_split, prepare_split_for_upload,
 };
+
+const INDEX_BATCH_DOCS: usize = 256;
 
 /// Owns the scratch directory so payload files survive until upload and retries finish.
 pub(super) struct PreparedSplit {
@@ -68,10 +71,12 @@ impl SplitWriter {
         document: ProcessedDoc,
         doc_data: &QuickwitDocData,
     ) -> anyhow::Result<()> {
-        let result = self.builder.add_document(document, doc_data);
+        self.builder.add_document(document, doc_data)
+    }
+
+    fn sync_memory(&mut self) {
         self.memory_usage
             .increment(self.builder.mem_usage() as f64 - self.memory_usage.delta());
-        result
     }
 
     pub fn finalize(self, doc_data: Arc<QuickwitDocData>) -> anyhow::Result<IndexedSplit> {
@@ -166,11 +171,9 @@ impl SplitBuilders {
     }
 
     fn add_processed_docs(&mut self, processed_docs: Vec<ProcessedDoc>) -> anyhow::Result<()> {
-        self.sync_doc_data_memory();
         let doc_data = self.converter.doc_data();
         let max_partitions = self.mapper.max_num_partitions().get() as usize;
         for document in processed_docs {
-            self.io_controls.check_if_alive()?;
             let partition = document.partition;
             if let Some(split) = self.splits.get_mut(&partition) {
                 split.add_document(document, doc_data)?;
@@ -186,13 +189,11 @@ impl SplitBuilders {
                 overflow.add_document(document, doc_data)?;
             }
         }
+        self.sync_doc_data_memory();
+        for split in self.splits.values_mut().chain(self.overflow.iter_mut()) {
+            split.sync_memory();
+        }
         Ok(())
-    }
-
-    pub fn add_document(&mut self, document: Bytes) -> anyhow::Result<()> {
-        self.io_controls.check_if_alive()?;
-        let processed_docs = self.converter.process_doc(document);
-        self.add_processed_docs(processed_docs)
     }
 
     #[cfg(test)]
@@ -221,9 +222,25 @@ impl SplitBuilders {
                 &self.pipeline_id.index_uid,
                 num_bytes,
             )?;
-            while let Some(document) = reader.read_document()? {
+            let mut pending_in_batch = 0usize;
+            while let Some(document) = reader.read_document_slice()? {
+                self.converter.parse_json_slice(document);
+                pending_in_batch += 1;
+                if pending_in_batch >= INDEX_BATCH_DOCS {
+                    self.io_controls.check_if_alive()?;
+                    let processed = self.converter.finish_pending();
+                    self.add_processed_docs(processed)?;
+                    pending_in_batch = 0;
+                    if self.should_flush() {
+                        self.memory_flushes.inc();
+                        self.prepare_splits(merge_policy, retention, &mut prepared)?;
+                    }
+                }
+            }
+            if pending_in_batch > 0 {
                 self.io_controls.check_if_alive()?;
-                self.add_document(document)?;
+                let processed = self.converter.finish_pending();
+                self.add_processed_docs(processed)?;
                 if self.should_flush() {
                     self.memory_flushes.inc();
                     self.prepare_splits(merge_policy, retention, &mut prepared)?;

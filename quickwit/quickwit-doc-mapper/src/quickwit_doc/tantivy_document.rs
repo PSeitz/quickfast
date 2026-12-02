@@ -265,14 +265,7 @@ impl Document for QuickwitDoc {
                     Binding::Original { offset, is_json } => {
                         let (value, _) = decode_value(&doc_nodes[offset as usize..], offset);
                         if matches!(value, QuickwitValue::Array(_))
-                            || !emit_nested_value(
-                                field_path_id,
-                                value,
-                                is_json,
-                                dictionary,
-                                stored_paths,
-                                emit,
-                            )
+                            || !emit_nested_value(field_path_id, value, is_json, stored_paths, emit)
                         {
                             return false;
                         }
@@ -282,7 +275,6 @@ impl Document for QuickwitDoc {
                             field_path_id,
                             &self.bindings.dynamic,
                             doc_nodes,
-                            dictionary,
                             stored_paths,
                             emit,
                         ) {
@@ -302,7 +294,7 @@ impl Document for QuickwitDoc {
                             else {
                                 return false;
                             };
-                            convert_leaf(leaf, is_json, dictionary)
+                            convert_leaf(leaf, is_json)
                         }
                         Binding::Dynamic => return false,
                         Binding::Computed(leaf) => leaf.as_ref_leaf(dictionary),
@@ -319,16 +311,12 @@ fn emit_nested_value<'a>(
     path_id: u32,
     value: QuickwitValue<'a>,
     is_json: bool,
-    dictionary: &'a ByteDictionary,
     stored_paths: &StoredPathTable,
     emit: &mut impl FnMut(u32, PathItem<'a>),
 ) -> bool {
     match value {
         QuickwitValue::Leaf(leaf) => {
-            emit(
-                path_id,
-                PathItem::Leaf(convert_leaf(leaf, is_json, dictionary)),
-            );
+            emit(path_id, PathItem::Leaf(convert_leaf(leaf, is_json)));
             true
         }
         QuickwitValue::Array(array) => {
@@ -343,10 +331,7 @@ fn emit_nested_value<'a>(
                 let QuickwitValue::Leaf(leaf) = elem else {
                     unreachable!("validated all array elements are leaves");
                 };
-                emit(
-                    path_id,
-                    PathItem::Leaf(convert_leaf(leaf, is_json, dictionary)),
-                );
+                emit(path_id, PathItem::Leaf(convert_leaf(leaf, is_json)));
             }
             true
         }
@@ -355,14 +340,7 @@ fn emit_nested_value<'a>(
                 let Some(child_path_id) = stored_paths.lookup_child(path_id, key_id) else {
                     return false;
                 };
-                if !emit_nested_value(
-                    child_path_id,
-                    value,
-                    is_json,
-                    dictionary,
-                    stored_paths,
-                    emit,
-                ) {
+                if !emit_nested_value(child_path_id, value, is_json, stored_paths, emit) {
                     return false;
                 }
             }
@@ -379,7 +357,6 @@ fn emit_dynamic_paths<'a>(
     parent_path_id: u32,
     mut entries: &'a [DynamicEntry],
     doc_nodes: &'a [u8],
-    dictionary: &'a ByteDictionary,
     stored_paths: &StoredPathTable,
     emit: &mut impl FnMut(u32, PathItem<'a>),
 ) -> bool {
@@ -389,16 +366,11 @@ fn emit_dynamic_paths<'a>(
         };
         let ok = match child {
             DynamicChild::Value(value) => {
-                emit_nested_value(child_path_id, value, true, dictionary, stored_paths, emit)
+                emit_nested_value(child_path_id, value, true, stored_paths, emit)
             }
-            DynamicChild::Partial(children) => emit_dynamic_paths(
-                child_path_id,
-                children,
-                doc_nodes,
-                dictionary,
-                stored_paths,
-                emit,
-            ),
+            DynamicChild::Partial(children) => {
+                emit_dynamic_paths(child_path_id, children, doc_nodes, stored_paths, emit)
+            }
         };
         if !ok {
             return false;
@@ -457,9 +429,7 @@ impl<'a> Value<'a> for MappedValue<'a> {
             View::Value { value, is_json } => (value, is_json),
         };
         match value {
-            QuickwitValue::Leaf(leaf) => {
-                ReferenceValue::Leaf(convert_leaf(leaf, is_json, self.dictionary))
-            }
+            QuickwitValue::Leaf(leaf) => ReferenceValue::Leaf(convert_leaf(leaf, is_json)),
             QuickwitValue::Array(array) => ReferenceValue::Array(MappedArray {
                 array,
                 dictionary: self.dictionary,
@@ -490,19 +460,14 @@ fn count_dynamic_children(mut entries: &[DynamicEntry]) -> usize {
 }
 
 #[inline]
-fn convert_leaf<'a>(
-    leaf: QuickwitLeafValue<'a>,
-    is_json: bool,
-    dictionary: &'a ByteDictionary,
-) -> ReferenceValueLeaf<'a> {
+fn convert_leaf(leaf: QuickwitLeafValue<'_>, is_json: bool) -> ReferenceValueLeaf<'_> {
     let leaf = match leaf {
         QuickwitLeafValue::Null => ReferenceValueLeaf::Null,
         QuickwitLeafValue::Bool(value) => ReferenceValueLeaf::Bool(value),
         QuickwitLeafValue::I64(value) => ReferenceValueLeaf::I64(value),
         QuickwitLeafValue::U64(value) => ReferenceValueLeaf::U64(value),
         QuickwitLeafValue::F64(value) => ReferenceValueLeaf::F64(value),
-        QuickwitLeafValue::String(id) => ReferenceValueLeaf::Str(dictionary.get_str(id)),
-        QuickwitLeafValue::InlineString(text) => ReferenceValueLeaf::Str(text),
+        QuickwitLeafValue::Str(text) => ReferenceValueLeaf::Str(text),
     };
     if !is_json {
         return leaf;

@@ -114,9 +114,9 @@ impl DocProcessorCounter {
         self.num_docs.load(Ordering::Relaxed)
     }
 
-    fn record_doc(&self, num_bytes: u64) {
-        self.num_docs.fetch_add(1, Ordering::Relaxed);
-        self.num_docs_metric.inc();
+    fn record_docs(&self, num_docs: u64, num_bytes: u64) {
+        self.num_docs.fetch_add(num_docs, Ordering::Relaxed);
+        self.num_docs_metric.inc_by(num_docs);
         self.num_bytes_metric.inc_by(num_bytes);
     }
 }
@@ -191,26 +191,29 @@ impl DocProcessorCounters {
             + self.transform_errors.get_num_docs()
     }
 
-    pub fn record_valid(&self, num_bytes: u64) {
+    pub fn record_valid_batch(&self, num_docs: u64, num_bytes: u64) {
+        if num_docs == 0 {
+            return;
+        }
         self.num_bytes_total.fetch_add(num_bytes, Ordering::Relaxed);
-        self.valid.record_doc(num_bytes);
+        self.valid.record_docs(num_docs, num_bytes);
     }
 
     pub fn record_error(&self, error: DocProcessorError, num_bytes: u64) {
         self.num_bytes_total.fetch_add(num_bytes, Ordering::Relaxed);
         match error {
             DocProcessorError::DocMapperParsing(_) => {
-                self.doc_mapper_errors.record_doc(num_bytes);
+                self.doc_mapper_errors.record_docs(1, num_bytes);
             }
             DocProcessorError::JsonParsing(_) => {
-                self.json_parse_errors.record_doc(num_bytes);
+                self.json_parse_errors.record_docs(1, num_bytes);
             }
             DocProcessorError::OltpLogsParsing(_) | DocProcessorError::OltpTracesParsing(_) => {
-                self.otlp_parse_errors.record_doc(num_bytes);
+                self.otlp_parse_errors.record_docs(1, num_bytes);
             }
             #[cfg(feature = "vrl")]
             DocProcessorError::Transform(_) => {
-                self.transform_errors.record_doc(num_bytes);
+                self.transform_errors.record_docs(1, num_bytes);
             }
         };
     }
@@ -333,9 +336,17 @@ impl DocumentConverter {
         self.doc_batch.take_data()
     }
 
-    /// Parses and maps a single raw document into the converter's open [`QuickwitDocData`].
-    pub fn process_doc(&mut self, raw_doc: Bytes) -> Vec<ProcessedDoc> {
-        self.process_docs(std::iter::once(raw_doc))
+    /// Parses a single JSON document slice into the converter's pending batch.
+    pub fn parse_json_slice(&mut self, raw_doc: &[u8]) {
+        if let Err(error) = self.doc_batch.parse(raw_doc) {
+            self.record_error(error.into(), raw_doc.len());
+        }
+    }
+
+    /// Maps all pending documents parsed into the converter's open [`QuickwitDocData`] and updates
+    /// valid/error counters once for the whole batch.
+    pub fn finish_pending(&mut self) -> Vec<ProcessedDoc> {
+        self.finish_pending_inner(&[])
     }
 
     /// Parses and maps raw documents into the converter's open [`QuickwitDocData`] without
@@ -349,9 +360,15 @@ impl DocumentConverter {
                 self.record_error(error, len);
             }
         }
+        self.finish_pending_inner(&otlp_payload_lens)
+    }
+
+    fn finish_pending_inner(&mut self, otlp_payload_lens: &[usize]) -> Vec<ProcessedDoc> {
         let mapped = self.doc_batch.map_pending(&self.doc_mapper);
         let doc_data = self.doc_batch.doc_data();
         let mut processed_docs = Vec::with_capacity(mapped.len());
+        let mut valid_docs = 0u64;
+        let mut valid_bytes = 0u64;
         for (i, (num_bytes, result)) in mapped.into_iter().enumerate() {
             let result = result.and_then(|(partition, doc)| {
                 let timestamp_opt = self.extract_timestamp(&doc, doc_data)?;
@@ -364,7 +381,8 @@ impl DocumentConverter {
             });
             match result {
                 Ok(doc) => {
-                    self.counters.record_valid(num_bytes as u64);
+                    valid_docs += 1;
+                    valid_bytes += num_bytes as u64;
                     processed_docs.push(doc);
                 }
                 Err(error) => {
@@ -377,6 +395,7 @@ impl DocumentConverter {
                 }
             }
         }
+        self.counters.record_valid_batch(valid_docs, valid_bytes);
         processed_docs
     }
 }

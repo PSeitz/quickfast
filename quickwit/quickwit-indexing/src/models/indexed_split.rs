@@ -246,6 +246,7 @@ impl IndexedSplitBuilder {
         let mut index_writer: SingleSegmentIndexWriter<QuickwitDoc> = self
             .index_builder
             .single_segment_index_writer(indexing_directory, 15_000_000)?;
+        let mut quickwit_doc = QuickwitDoc::with_data(doc_data);
         if let Some(doc_clusterer) = self.doc_clusterer_opt.take() {
             let index_label = index_label(&split_attrs.index_uid.index_id);
             let labels = label_values!(
@@ -253,17 +254,19 @@ impl IndexedSplitBuilder {
                 split_attrs.source_id.to_string()
             );
             let histogram = histogram!(parent: DOCS_CLUSTER_GROUP_SIZE, labels: [labels]);
-            doc_clusterer.drain(doc_data.dictionary(), &mut |docs| {
+            doc_clusterer.drain(&mut |docs| {
                 histogram.observe(docs.len() as f64);
                 for doc in docs {
-                    index_writer.add_document(doc.into_quickwit_doc(doc_data.clone()))?;
+                    quickwit_doc.set_doc(doc);
+                    index_writer.add_document_ref(&quickwit_doc)?;
                 }
                 Ok::<(), tantivy::TantivyError>(())
             })?;
         } else {
             for doc in self.buffered_docs.drain(..) {
+                quickwit_doc.set_doc(doc);
                 index_writer
-                    .add_document(doc.into_quickwit_doc(doc_data.clone()))
+                    .add_document_ref(&quickwit_doc)
                     .context("failed to add document")?;
             }
         }

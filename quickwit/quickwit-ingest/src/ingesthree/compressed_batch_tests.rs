@@ -41,7 +41,7 @@ proptest! {
         prop_assert_eq!(decoded.num_docs, batch.num_docs);
         for document in documents {
             let decoded_document = decoded.next_document().unwrap();
-            prop_assert_eq!(decoded_document.as_ref(), document.as_slice());
+            prop_assert_eq!(decoded_document, document.as_slice());
         }
         prop_assert!(decoded.next_document().is_none());
     }
@@ -61,7 +61,7 @@ fn test_batch_bound_rejects_overflow_and_empty_requests() {
     let batch = CompressedBatch::new([b""]).unwrap();
     assert_eq!(
         DecodedBatch::decode(&batch.data).unwrap().next_document(),
-        Some(Bytes::new())
+        Some(b"".as_slice())
     );
 }
 
@@ -158,10 +158,7 @@ fn test_large_batch_roundtrip() {
     let document = vec![42u8; 8 * 1024 * 1024 + 1];
     let batch = CompressedBatch::new([&document]).unwrap();
     let mut decoded = DecodedBatch::decode(&batch.data).unwrap();
-    assert_eq!(
-        decoded.next_document().unwrap().as_ref(),
-        document.as_slice()
-    );
+    assert_eq!(decoded.next_document().unwrap(), document.as_slice());
     assert!(decoded.next_document().is_none());
 }
 

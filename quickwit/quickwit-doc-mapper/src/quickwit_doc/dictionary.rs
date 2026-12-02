@@ -24,8 +24,6 @@ const SLAB_BITS: u32 = 25;
 const SLAB_SIZE: usize = 1 << SLAB_BITS;
 const SLAB_MASK: u32 = (SLAB_SIZE - 1) as u32;
 const INITIAL_SLAB_CAPACITY: usize = 4 * 1024;
-const MAX_INTERNED_VALUE_LEN: usize = 128;
-const MAX_INTERNED_VALUES: usize = 4096;
 
 /// Opaque 32-bit handle to a contiguous slice stored in [`ByteSlabs`].
 /// Encodes `(slab_idx << SLAB_BITS) | offset_in_slab`; `u32::MAX` denotes the empty slice.
@@ -92,23 +90,17 @@ impl ByteSlabs {
     }
 }
 
-/// Stores deduplicated bytes for a flush window. Object keys are always deduplicated in
-/// `key_lookup`. Short string values (`<= 128` bytes) share `value_lookup` up to
-/// `MAX_INTERNED_VALUES`; strings beyond the cap or length limit are stored inline in the
-/// document's node buffer so `entries` and `value_lookup` remain L1/L2-resident.
-///
-/// Invariant: within one flush window, every occurrence of a given string value is either
-/// interned under the same `u32` ID (if inserted before the cap) or stored inline (never mixed).
+/// Stores deduplicated object keys and mapped binary/IP payloads for a flush window in a flat
+/// contiguous buffer so lookups need no slab indirection or length-prefix decoding.
 #[derive(Clone, Debug, Default)]
 pub struct ByteDictionary {
-    bytes: ByteSlabs,
-    entries: Vec<SlabSlice>,
+    bytes: Vec<u8>,
+    ranges: Vec<(u32, u32)>,
     // Indexes interned object keys for deduplication and O(1) lookup.
     key_lookup: HashTable<u32>,
-    // Shared, globally capped hash table for low-cardinality string values across all keys.
-    value_lookup: HashTable<u32>,
 }
 
+#[inline]
 fn hash_bytes(bytes: &[u8]) -> u64 {
     FxBuildHasher.hash_one(bytes)
 }
@@ -117,11 +109,12 @@ impl ByteDictionary {
     /// Borrows the bytes for an ID from this dictionary.
     #[inline]
     pub fn get_bytes(&self, id: u32) -> &[u8] {
-        self.bytes.get(self.entries[id as usize])
+        let (start, end) = self.ranges[id as usize];
+        &self.bytes[start as usize..end as usize]
     }
 
     /// Borrows an entry as UTF-8 text. Callers must only pass IDs created from valid `&str`
-    /// inputs (`intern_key` / `try_intern_value_str`).
+    /// inputs (`intern_key`).
     #[inline]
     pub fn get_str(&self, id: u32) -> &str {
         let bytes = self.get_bytes(id);
@@ -160,48 +153,26 @@ impl ByteDictionary {
         }
         let id = self.intern(bytes);
         self.key_lookup.insert_unique(hash, id, |id| {
-            hash_bytes(self.bytes.get(self.entries[*id as usize]))
+            let (start, end) = self.ranges[*id as usize];
+            hash_bytes(&self.bytes[start as usize..end as usize])
         });
         id
-    }
-
-    /// Interns a short string value when already present or while `value_lookup` has room.
-    /// Returns `None` when the caller should store the string inline in the document's node
-    /// buffer instead.
-    pub(super) fn try_intern_value_str(&mut self, text: &str) -> Option<u32> {
-        let bytes = text.as_bytes();
-        if bytes.len() > MAX_INTERNED_VALUE_LEN {
-            return None;
-        }
-        let hash = hash_bytes(bytes);
-        if let Some(&id) = self
-            .value_lookup
-            .find(hash, |id| self.get_bytes(*id) == bytes)
-        {
-            return Some(id);
-        }
-        if self.value_lookup.len() >= MAX_INTERNED_VALUES {
-            return None;
-        }
-        let id = self.intern(bytes);
-        self.value_lookup.insert_unique(hash, id, |id| {
-            hash_bytes(self.bytes.get(self.entries[*id as usize]))
-        });
-        Some(id)
     }
 
     pub(crate) fn intern(&mut self, bytes: &[u8]) -> u32 {
-        let id = self.entries.len() as u32;
-        self.entries.push(self.bytes.append(bytes));
+        let id = self.ranges.len() as u32;
+        let start = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(bytes);
+        let end = self.bytes.len() as u32;
+        self.ranges.push((start, end));
         id
     }
 
-    /// Retained heap bytes across stored bytes, offset index, and lookup tables.
+    /// Retained heap bytes across stored bytes, range index, and key lookup table.
     pub fn mem_usage(&self) -> usize {
-        self.bytes.mem_usage()
-            + self.entries.len() * std::mem::size_of::<SlabSlice>()
+        self.bytes.capacity()
+            + self.ranges.capacity() * std::mem::size_of::<(u32, u32)>()
             + self.key_lookup.allocation_size()
-            + self.value_lookup.allocation_size()
     }
 }
 
@@ -233,32 +204,4 @@ fn test_byte_slabs_rollover_and_oversized() {
     assert_eq!(slabs.get(slice_b), chunk_b.as_slice());
     assert_eq!(slabs.get(slice_big), oversized.as_slice());
     assert_eq!(slabs.get(slice_tail), b"x");
-}
-
-#[cfg(test)]
-#[test]
-fn test_value_interning_global_cap() {
-    let mut dict = ByteDictionary::default();
-
-    // Short values deduplicate across calls.
-    let svc_a = dict.try_intern_value_str("checkout").unwrap();
-    let svc_b = dict.try_intern_value_str("checkout").unwrap();
-    assert_eq!(svc_a, svc_b);
-    assert_eq!(dict.get_str(svc_a), "checkout");
-
-    // Values over MAX_INTERNED_VALUE_LEN return None so callers store them inline.
-    let long = "x".repeat(MAX_INTERNED_VALUE_LEN + 1);
-    assert_eq!(dict.try_intern_value_str(&long), None);
-
-    // Fill up to MAX_INTERNED_VALUES; new unique values beyond the cap return None while
-    // already-interned values keep hitting the lookup table.
-    let remaining = MAX_INTERNED_VALUES - dict.value_lookup.len();
-    for i in 0..remaining {
-        assert!(dict.try_intern_value_str(&format!("val-{i}")).is_some());
-    }
-    assert_eq!(dict.value_lookup.len(), MAX_INTERNED_VALUES);
-    let entries_before = dict.entries.len();
-    assert_eq!(dict.try_intern_value_str("overflow-val"), None);
-    assert_eq!(dict.entries.len(), entries_before);
-    assert_eq!(dict.try_intern_value_str("checkout"), Some(svc_a));
 }

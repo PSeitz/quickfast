@@ -182,8 +182,7 @@ impl LeafType {
         dictionary: &mut ByteDictionary,
     ) -> Result<Option<ComputedLeaf>, String> {
         use QuickwitLeafValue as Scalar;
-        if let Leaf(leaf) = value
-            && let Some(text) = leaf.as_str(dictionary)
+        if let Leaf(Scalar::Str(text)) = value
             && !matches!(self, Self::Bool(_) | Self::Json(_))
         {
             let converted = match self {
@@ -326,7 +325,6 @@ fn format_quickwit_value(value: QuickwitValue<'_>, dictionary: &ByteDictionary) 
         Leaf(QuickwitLeafValue::F64(num)) => format!("{num:?}"),
         Leaf(QuickwitLeafValue::Bool(boolean)) => boolean.to_string(),
         Leaf(Null) => "null".to_string(),
-        Leaf(QuickwitLeafValue::String(id)) => format!("{:?}", dictionary.get_str(id)),
-        Leaf(QuickwitLeafValue::InlineString(text)) => format!("{text:?}"),
+        Leaf(QuickwitLeafValue::Str(text)) => format!("{text:?}"),
     }
 }
