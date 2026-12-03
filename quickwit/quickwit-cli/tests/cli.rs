@@ -931,23 +931,30 @@ async fn test_all_with_s3_localstack_cli() {
 
     local_ingest_docs(s3_uri, &test_env).await.unwrap();
 
-    // Cli search
-    let args = SearchIndexArgs {
-        client_args: test_env.default_client_args(),
-        index_id: index_id.clone(),
-        query: "level:info".to_string(),
-        aggregation: None,
-        max_hits: 20,
-        start_offset: 0,
-        search_fields: None,
-        snippet_fields: None,
-        start_timestamp: None,
-        end_timestamp: None,
-        sort_by_score: false,
-    };
-
-    let search_res = search_index(args).await.unwrap();
-    assert_eq!(search_res.num_hits, 2);
+    // Cli search: wait for the server's file-backed metastore poll to pick up the split
+    // published by `local_ingest_docs`.
+    let mut num_hits = 0;
+    for _ in 0..50 {
+        let args = SearchIndexArgs {
+            client_args: test_env.default_client_args(),
+            index_id: index_id.clone(),
+            query: "level:info".to_string(),
+            aggregation: None,
+            max_hits: 20,
+            start_offset: 0,
+            search_fields: None,
+            snippet_fields: None,
+            start_timestamp: None,
+            end_timestamp: None,
+            sort_by_score: false,
+        };
+        num_hits = search_index(args).await.unwrap().num_hits;
+        if num_hits == 2 {
+            break;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(num_hits, 2);
 
     let query_response = reqwest::get(format!(
         "http://127.0.0.1:{}/api/v1/{}/search?query=level:info",

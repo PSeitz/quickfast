@@ -213,35 +213,48 @@ pub async fn create_test_env(
     }
 
     // TODO: refactor when we have a singleton storage resolver.
-    let (metastore_uri, storage_resolver, metastore_resolver, extra_node_config) =
-        match storage_type {
-            TestStorageType::LocalFileSystem => (
-                Uri::from_str(&format!("file://{}", indexes_dir_path.display())).unwrap(),
+    let (
+        metastore_uri,
+        config_metastore_uri,
+        storage_resolver,
+        metastore_resolver,
+        extra_node_config,
+    ) = match storage_type {
+        TestStorageType::LocalFileSystem => {
+            let metastore_uri =
+                Uri::from_str(&format!("file://{}", indexes_dir_path.display())).unwrap();
+            let config_metastore_uri = metastore_uri.to_string();
+            (
+                metastore_uri,
+                config_metastore_uri,
                 StorageResolver::unconfigured(),
                 MetastoreResolver::unconfigured(),
                 "",
-            ),
-            TestStorageType::S3 => {
-                // Localstack rejects the checksum header + trailer emitted by the SDK on the
-                // default CRC32C path, so force MD5 for the S3 test environment.
-                let storage_configs =
-                    StorageConfigs::new(vec![StorageConfig::S3(S3StorageConfig {
-                        checksum_algorithm: ChecksumAlgorithm::Md5,
-                        ..Default::default()
-                    })]);
-                let storage_resolver = StorageResolver::configured(&storage_configs);
-                let metastore_resolver = MetastoreResolver::configured(
-                    storage_resolver.clone(),
-                    &MetastoreConfigs::default(),
-                );
-                (
-                    Uri::for_test("s3://quickwit-integration-tests/indexes"),
-                    storage_resolver,
-                    metastore_resolver,
-                    "    storage:\n        s3:\n            checksum_algorithm: md5\n",
-                )
-            }
-        };
+            )
+        }
+        TestStorageType::S3 => {
+            // LocalStack rejects streaming CRC32C uploads (its trailing-header check matches
+            // both `crc32` and `crc32c`), so force MD5 for the S3 test environment. Because
+            // configuring `storage.s3` bypasses the process-global unconfigured metastore
+            // cache, enable polling so the server observes splits published by `local-ingest`.
+            let storage_configs = StorageConfigs::new(vec![StorageConfig::S3(S3StorageConfig {
+                checksum_algorithm: ChecksumAlgorithm::Md5,
+                ..Default::default()
+            })]);
+            let storage_resolver = StorageResolver::configured(&storage_configs);
+            let metastore_resolver = MetastoreResolver::configured(
+                storage_resolver.clone(),
+                &MetastoreConfigs::default(),
+            );
+            (
+                Uri::for_test("s3://quickwit-integration-tests/indexes"),
+                "s3://quickwit-integration-tests/indexes#polling_interval=1s".to_string(),
+                storage_resolver,
+                metastore_resolver,
+                "    storage:\n        s3:\n            checksum_algorithm: md5\n",
+            )
+        }
+    };
     let storage = storage_resolver.resolve(&metastore_uri).await?;
     let index_uri = metastore_uri.join(&index_id).unwrap();
     let index_config_path = resources_dir_path.join("index_config.yaml");
@@ -273,7 +286,7 @@ pub async fn create_test_env(
         &node_config_path,
         // A poor's man templating engine reloaded...
         format!("{DEFAULT_QUICKWIT_CONFIG}{extra_node_config}")
-            .replace("#metastore_uri", metastore_uri.as_str())
+            .replace("#metastore_uri", &config_metastore_uri)
             .replace("#data_dir", data_dir_path.to_str().unwrap())
             .replace("#rest_listen_port", &rest_listen_port.to_string())
             .replace("#grpc_listen_port", &grpc_listen_port.to_string()),
