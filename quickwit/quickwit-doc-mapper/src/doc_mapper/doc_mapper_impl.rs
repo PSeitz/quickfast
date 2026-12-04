@@ -721,7 +721,6 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use std::iter::zip;
 
-    use itertools::Itertools;
     use quickwit_common::PathHasher;
     use quickwit_query::query_ast::query_ast_from_user_text;
     use serde_json::{self, Value as JsonValue, json};
@@ -803,19 +802,25 @@ mod tests {
             let owned_value: OwnedValue = value.into();
             let field_name = schema.get_field_name(field);
             if field_name == SOURCE_FIELD_NAME {
-                // some part of aws-sdk enables `preserve_order` on serde_json.
-                // to get "normal" equality, we are forced to recreate the json object
-                // with sorted keys.
-                let sorted_json_values = json_doc
-                    .as_object()
-                    .unwrap()
-                    .clone()
-                    .into_iter()
-                    .sorted_by(|k1, k2| k1.0.cmp(&k2.0))
-                    .collect::<serde_json::Map<_, _>>();
+                fn sort_object_keys(value: OwnedValue) -> OwnedValue {
+                    match value {
+                        OwnedValue::Object(entries) => {
+                            let mut sorted: Vec<_> = entries
+                                .into_iter()
+                                .map(|(key, val)| (key, sort_object_keys(val)))
+                                .collect();
+                            sorted.sort_by(|(k1, _), (k2, _)| k1.cmp(k2));
+                            OwnedValue::Object(sorted)
+                        }
+                        OwnedValue::Array(items) => {
+                            OwnedValue::Array(items.into_iter().map(sort_object_keys).collect())
+                        }
+                        other => other,
+                    }
+                }
                 assert_eq!(
-                    tantivy::schema::OwnedValue::from(value.as_value()),
-                    tantivy::schema::OwnedValue::from(sorted_json_values)
+                    sort_object_keys(OwnedValue::from(value.as_value())),
+                    sort_object_keys(OwnedValue::from(json_doc.as_object().unwrap().clone())),
                 );
             } else if field_name == DYNAMIC_FIELD_NAME {
                 assert_eq!(
