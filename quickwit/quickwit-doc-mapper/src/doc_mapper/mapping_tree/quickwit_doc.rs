@@ -23,13 +23,18 @@ use super::{
 use crate::QuickwitValue::Leaf;
 use crate::quickwit_doc::QuickwitLeafValue::{Null, U64};
 use crate::quickwit_doc::{
-    ByteDictionary, ComputedLeaf, FieldBindings, QuickwitLeafValue, QuickwitObject,
+    ByteDictionary, ComputedLeaf, FieldBindings, QuickwitLeafValue, QuickwitObject, decode_value,
+    read_u32, value_encoded_len,
 };
 use crate::{Cardinality, DocParsingError, ModeType, QuickwitValue};
 
 // Paths store key IDs because converting a leaf can grow the dictionary during traversal.
-fn field_name(path: &[u32], dictionary: &ByteDictionary) -> String {
-    path.iter().map(|id| dictionary.get_str(*id)).join(".")
+fn field_name(path: &[u32], leaf_key: u32, dictionary: &ByteDictionary) -> String {
+    path.iter()
+        .copied()
+        .chain([leaf_key])
+        .map(|id| dictionary.get_str(id))
+        .join(".")
 }
 
 impl MappingNode {
@@ -41,44 +46,71 @@ impl MappingNode {
         path: &mut Vec<u32>,
         bindings: &mut FieldBindings,
     ) -> Result<(), DocParsingError> {
-        for (key, entry_offset, value_offset, value) in object.entries() {
-            path.push(key);
-            let name = dictionary.get_str(key);
-            match self.branches.get(name) {
-                Some(MappingTree::Leaf(leaf)) => {
-                    leaf.bind_values(value, value_offset, dictionary, mode, path, bindings)?;
-                }
-                Some(MappingTree::Node(node)) => match value {
-                    QuickwitValue::Object(child) => {
-                        let header =
-                            (mode == ModeType::Dynamic).then(|| bindings.begin_dynamic_object(key));
-                        node.map_tantivy_fields(child, dictionary, mode, path, bindings)?;
-                        if let Some(header) = header {
-                            bindings.end_dynamic_object(header);
-                        }
-                    }
-                    QuickwitValue::Array(items)
-                        if items.iter().all(|item| matches!(item, Leaf(Null))) => {}
-                    Leaf(Null) => {}
-                    _ => {
-                        return Err(DocParsingError::ValueError(
-                            field_name(path, dictionary),
-                            format!(
-                                "expected an JSON object, got {}",
-                                format_quickwit_value(value, dictionary)
-                            ),
-                        ));
-                    }
-                },
+        let (mut body, mut offset) = object.raw_parts();
+        while !body.is_empty() {
+            let key = read_u32(body);
+            let entry_offset = offset;
+            let value_offset = offset + 4;
+            let val_slice = &body[4..];
+            let value_size = match self.branches.get(dictionary.get_str(key)) {
                 None if mode == ModeType::Strict => {
                     return Err(DocParsingError::NoSuchFieldInSchema(field_name(
-                        path, dictionary,
+                        path, key, dictionary,
                     )));
                 }
-                None if mode == ModeType::Dynamic => bindings.push_dynamic_whole(entry_offset),
-                None => {}
-            }
-            path.pop();
+                None => {
+                    if mode == ModeType::Dynamic {
+                        bindings.push_dynamic_whole(entry_offset);
+                    }
+                    value_encoded_len(val_slice)
+                }
+                Some(branch) => {
+                    let (value, value_size) = decode_value(val_slice, value_offset);
+                    match branch {
+                        MappingTree::Leaf(leaf) => {
+                            leaf.bind_values(
+                                value,
+                                value_offset,
+                                dictionary,
+                                mode,
+                                path,
+                                key,
+                                bindings,
+                            )?;
+                        }
+                        MappingTree::Node(node) => match value {
+                            QuickwitValue::Object(child) => {
+                                path.push(key);
+                                let header = (mode == ModeType::Dynamic)
+                                    .then(|| bindings.begin_dynamic_object(key));
+                                let res = node
+                                    .map_tantivy_fields(child, dictionary, mode, path, bindings);
+                                path.pop();
+                                res?;
+                                if let Some(header) = header {
+                                    bindings.end_dynamic_object(header);
+                                }
+                            }
+                            QuickwitValue::Array(items)
+                                if items.iter().all(|item| matches!(item, Leaf(Null))) => {}
+                            Leaf(Null) => {}
+                            _ => {
+                                return Err(DocParsingError::ValueError(
+                                    field_name(path, key, dictionary),
+                                    format!(
+                                        "expected an JSON object, got {}",
+                                        format_quickwit_value(value, dictionary)
+                                    ),
+                                ));
+                            }
+                        },
+                    }
+                    value_size
+                }
+            };
+            let step = 4 + value_size;
+            body = &body[step..];
+            offset += step as u32;
         }
         Ok(())
     }
@@ -104,6 +136,7 @@ impl MappingNode {
 }
 
 impl MappingLeaf {
+    #[allow(clippy::too_many_arguments)]
     fn bind_values(
         &self,
         value: QuickwitValue<'_>,
@@ -111,28 +144,29 @@ impl MappingLeaf {
         dictionary: &mut ByteDictionary,
         mode: ModeType,
         path: &[u32],
+        key: u32,
         bindings: &mut FieldBindings,
     ) -> Result<(), DocParsingError> {
         if matches!(self.typ, LeafType::TieBreaker) {
             return check_supplied_tie_breaker_value(
                 matches!(value, Leaf(Null)),
                 mode == ModeType::Strict,
-                field_name(path, dictionary),
+                field_name(path, key, dictionary),
             );
         }
         match value {
             QuickwitValue::Array(items) => {
                 if self.cardinality == Cardinality::SingleValued {
                     return Err(DocParsingError::MultiValuesNotSupported(field_name(
-                        path, dictionary,
+                        path, key, dictionary,
                     )));
                 }
                 for (item_offset, item) in items.entries() {
-                    self.bind_item(item, item_offset, dictionary, path, bindings)?;
+                    self.bind_item(item, item_offset, dictionary, path, key, bindings)?;
                 }
             }
             scalar => {
-                self.bind_item(scalar, value_offset, dictionary, path, bindings)?;
+                self.bind_item(scalar, value_offset, dictionary, path, key, bindings)?;
             }
         }
         Ok(())
@@ -144,6 +178,7 @@ impl MappingLeaf {
         item_offset: u32,
         dictionary: &mut ByteDictionary,
         path: &[u32],
+        key: u32,
         bindings: &mut FieldBindings,
     ) -> Result<(), DocParsingError> {
         if matches!(item, Leaf(Null)) {
@@ -153,7 +188,7 @@ impl MappingLeaf {
         let converted = self
             .typ
             .convert_quickwit_value(item, dictionary)
-            .map_err(|err| DocParsingError::ValueError(field_name(path, dictionary), err))?;
+            .map_err(|err| DocParsingError::ValueError(field_name(path, key, dictionary), err))?;
         if let Some(converted) = converted {
             for field in target_fields {
                 bindings.bind_computed(field, converted);

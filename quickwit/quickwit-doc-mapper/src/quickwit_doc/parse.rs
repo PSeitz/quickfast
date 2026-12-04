@@ -47,6 +47,7 @@ pub struct QuickwitDocBatch {
     simd_buffers: Buffers,
     tape: Tape<'static>,
     key_scratch: Vec<u64>,
+    prev_key_ids: Vec<u32>,
 }
 
 impl Default for QuickwitDocBatch {
@@ -59,6 +60,7 @@ impl Default for QuickwitDocBatch {
             simd_buffers: Buffers::default(),
             tape: Tape(Vec::new()),
             key_scratch: Vec::new(),
+            prev_key_ids: Vec::new(),
         }
     }
 }
@@ -123,6 +125,8 @@ impl QuickwitDocBatch {
                 dictionary: &mut self.data.dictionary,
                 out: &mut self.node_scratch,
                 keys: &mut self.key_scratch,
+                prev_key_ids: &mut self.prev_key_ids,
+                key_pos: 0,
                 structure_hash: 0,
                 paths_hash: 0,
             };
@@ -180,6 +184,7 @@ impl QuickwitDocBatch {
     /// Takes the accumulated [`QuickwitDocData`], resetting the internal dictionary and node
     /// buffer for the next indexing window while retaining parser scratch buffers.
     pub fn take_data(&mut self) -> Arc<QuickwitDocData> {
+        self.prev_key_ids.clear();
         Arc::new(std::mem::take(&mut self.data))
     }
 }
@@ -189,20 +194,46 @@ struct TapeEncoder<'a, 'b> {
     dictionary: &'b mut ByteDictionary,
     out: &'b mut Vec<u8>,
     keys: &'b mut Vec<u64>,
+    prev_key_ids: &'b mut Vec<u32>,
+    key_pos: usize,
     structure_hash: u64,
     paths_hash: u64,
 }
 
 impl<'a> TapeEncoder<'a, '_> {
+    #[inline]
+    fn intern_key(&mut self, key_str: &str) -> u32 {
+        let pos = self.key_pos;
+        self.key_pos = pos + 1;
+        if let Some(&pred_id) = self.prev_key_ids.get(pos)
+            && self.dictionary.get_bytes(pred_id) == key_str.as_bytes()
+        {
+            return pred_id;
+        }
+        let id = self.dictionary.intern_key(key_str);
+        if pos < self.prev_key_ids.len() {
+            self.prev_key_ids[pos] = id;
+        } else {
+            self.prev_key_ids.push(id);
+        }
+        id
+    }
+
     fn write_object(&mut self, cursor: &mut usize, len: usize, path_hash: Option<u64>) {
         let scratch_base = self.keys.len();
-        for _ in 0..len {
+        let mut strictly_sorted = true;
+        let mut prev_key_id = 0u32;
+        for idx in 0..len {
             let Node::String(key_str) = self.tape[*cursor] else {
                 unreachable!("simd_json object key must be a string");
             };
             *cursor += 1;
             let val_idx = *cursor;
-            let key_id = self.dictionary.intern_key(key_str);
+            let key_id = self.intern_key(key_str);
+            if idx > 0 && key_id <= prev_key_id {
+                strictly_sorted = false;
+            }
+            prev_key_id = key_id;
             // Pack `(key_id, val_idx)` so sorting is a single integer sort and duplicate keys end
             // up in ascending `val_idx` order (last occurrence wins).
             self.keys.push(((key_id as u64) << 32) | (val_idx as u64));
@@ -212,19 +243,24 @@ impl<'a> TapeEncoder<'a, '_> {
             };
         }
 
-        let entries = &mut self.keys[scratch_base..];
-        entries.sort_unstable();
-        let mut unique_len = 0;
-        for read_idx in 0..entries.len() {
-            if read_idx + 1 < entries.len()
-                && (entries[read_idx] >> 32) == (entries[read_idx + 1] >> 32)
-            {
-                continue;
+        let unique_len = if strictly_sorted {
+            len
+        } else {
+            let entries = &mut self.keys[scratch_base..];
+            entries.sort_unstable();
+            let mut unique_len = 0;
+            for read_idx in 0..entries.len() {
+                if read_idx + 1 < entries.len()
+                    && (entries[read_idx] >> 32) == (entries[read_idx + 1] >> 32)
+                {
+                    continue;
+                }
+                entries[unique_len] = entries[read_idx];
+                unique_len += 1;
             }
-            entries[unique_len] = entries[read_idx];
-            unique_len += 1;
-        }
-        self.keys.truncate(scratch_base + unique_len);
+            self.keys.truncate(scratch_base + unique_len);
+            unique_len
+        };
 
         let body_len_pos = begin_container(self.out, TAG_OBJECT, unique_len);
         for idx in scratch_base..scratch_base + unique_len {

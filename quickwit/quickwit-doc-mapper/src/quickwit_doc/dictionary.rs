@@ -12,11 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::hash::BuildHasher;
+use std::hash::Hasher;
 use std::net::Ipv6Addr;
 
 use hashbrown::HashTable;
-use rustc_hash::FxBuildHasher;
+use rustc_hash::FxHasher;
 
 use super::{len_prefix_size, read_len_prefixed, write_len_prefixed};
 
@@ -102,7 +102,9 @@ pub struct ByteDictionary {
 
 #[inline]
 fn hash_bytes(bytes: &[u8]) -> u64 {
-    FxBuildHasher.hash_one(bytes)
+    let mut hasher = FxHasher::default();
+    hasher.write(bytes);
+    hasher.finish()
 }
 
 impl ByteDictionary {

@@ -331,7 +331,7 @@ pub(crate) fn decode_value<'a>(slice: &'a [u8], offset: u32) -> (QuickwitValue<'
 }
 
 #[inline]
-fn value_encoded_len(slice: &[u8]) -> usize {
+pub(crate) fn value_encoded_len(slice: &[u8]) -> usize {
     match slice[0] {
         TAG_NULL | TAG_FALSE | TAG_TRUE => 1,
         TAG_I64 | TAG_U64 | TAG_F64 => 9,
@@ -375,6 +375,11 @@ impl<'a> QuickwitObject<'a> {
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.len as usize
+    }
+
+    #[inline]
+    pub(crate) fn raw_parts(self) -> (&'a [u8], u32) {
+        (self.body, self.body_offset)
     }
 
     /// Iterates over literal field names and values.

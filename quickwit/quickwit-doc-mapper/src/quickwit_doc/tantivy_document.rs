@@ -191,8 +191,9 @@ impl<'a> Iterator for MappedFields<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let &(field, binding) = self.bindings.next()?;
         let view = match binding {
-            Binding::Original { offset, is_json } => View::Value {
-                value: decode_value(&self.nodes[offset as usize..], offset).0,
+            Binding::Original { offset, is_json } => View::Original {
+                nodes: self.nodes,
+                offset,
                 is_json,
             },
             Binding::Dynamic => View::Dynamic {
@@ -399,6 +400,11 @@ impl<'a> MappedValue<'a> {
 
 #[derive(Clone, Copy, Debug)]
 enum View<'a> {
+    Original {
+        nodes: &'a [u8],
+        offset: u32,
+        is_json: bool,
+    },
     Value {
         value: QuickwitValue<'a>,
         is_json: bool,
@@ -426,6 +432,11 @@ impl<'a> Value<'a> for MappedValue<'a> {
                     remaining: count_dynamic_children(entries),
                 }));
             }
+            View::Original {
+                nodes,
+                offset,
+                is_json,
+            } => (decode_value(&nodes[offset as usize..], offset).0, is_json),
             View::Value { value, is_json } => (value, is_json),
         };
         match value {
