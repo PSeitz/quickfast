@@ -336,6 +336,11 @@ impl DocumentConverter {
         self.doc_batch.take_data()
     }
 
+    /// Reclaims allocations from a finalized [`QuickwitDocData`] for the next indexing window.
+    pub fn recycle_doc_data(&mut self, data: Arc<QuickwitDocData>) {
+        self.doc_batch.recycle_data(data);
+    }
+
     /// Parses a single JSON document slice into the converter's pending batch.
     pub fn parse_json_slice(&mut self, raw_doc: &[u8]) {
         if let Err(error) = self.doc_batch.parse(raw_doc) {

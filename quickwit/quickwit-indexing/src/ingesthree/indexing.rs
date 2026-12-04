@@ -279,6 +279,7 @@ impl SplitBuilders {
                 payload,
             });
         }
+        self.converter.recycle_doc_data(doc_data);
         Ok(())
     }
 

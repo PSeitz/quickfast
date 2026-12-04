@@ -34,7 +34,7 @@ use aws_sdk_s3::config::{
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::operation::delete_objects::DeleteObjectsOutput;
 use aws_sdk_s3::operation::get_object::{GetObjectError, GetObjectOutput};
-use aws_sdk_s3::primitives::{AggregatedBytes, ByteStream};
+use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::builders::ObjectIdentifierBuilder;
 use aws_sdk_s3::types::{
     ChecksumAlgorithm, CompletedMultipartUpload, CompletedPart, Delete, EncodingType,
@@ -740,9 +740,19 @@ impl S3CompatibleObjectStorage {
         })
         .await?;
         // only record ranged get request as being in flight
-        let _in_flight_guards =
-            range_opt.map(|range| object_storage_get_slice_in_flight_guards(range.len()));
-        download_all(get_object_output.body).await
+        let _in_flight_guards = range_opt
+            .as_ref()
+            .map(|range| object_storage_get_slice_in_flight_guards(range.len()));
+        let content_length_opt = get_object_output
+            .content_length()
+            .and_then(|len| usize::try_from(len).ok())
+            .or_else(|| range_opt.as_ref().map(Range::len));
+        download_all(
+            get_object_output.body,
+            content_length_opt,
+            range_opt.is_none(),
+        )
+        .await
     }
 
     /// Bulk delete implementation based on the DeleteObject API:
@@ -881,16 +891,120 @@ impl S3CompatibleObjectStorage {
     }
 }
 
-async fn download_all(byte_stream: ByteStream) -> StorageResult<Bytes> {
-    let aggregated: AggregatedBytes = byte_stream
-        .collect()
+const DOWNLOAD_POOL_MIN_CAPACITY: usize = 1024 * 1024;
+const DOWNLOAD_POOL_MAX_BYTES: usize = 500 * 1024 * 1024;
+
+struct DownloadBufferPool {
+    buffers: Vec<Vec<u8>>,
+    total_bytes: usize,
+}
+
+static DOWNLOAD_BUFFER_POOL: std::sync::Mutex<DownloadBufferPool> =
+    std::sync::Mutex::new(DownloadBufferPool {
+        buffers: Vec::new(),
+        total_bytes: 0,
+    });
+
+struct PooledDownloadBuffer(Vec<u8>);
+
+impl AsRef<[u8]> for PooledDownloadBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for PooledDownloadBuffer {
+    fn drop(&mut self) {
+        let cap = self.0.capacity();
+        if cap >= DOWNLOAD_POOL_MIN_CAPACITY {
+            let mut pool = DOWNLOAD_BUFFER_POOL.lock().unwrap();
+            if pool.total_bytes.saturating_add(cap) <= DOWNLOAD_POOL_MAX_BYTES {
+                let mut buf = std::mem::take(&mut self.0);
+                buf.clear();
+                pool.total_bytes += cap;
+                pool.buffers.push(buf);
+            }
+        }
+    }
+}
+
+fn take_pooled_download_buffer(expected_len: usize) -> Vec<u8> {
+    let mut pool = DOWNLOAD_BUFFER_POOL.lock().unwrap();
+    let max_cap = expected_len.saturating_mul(2);
+    let idx = pool
+        .buffers
+        .iter()
+        .enumerate()
+        .filter(|(_, buf)| buf.capacity() >= expected_len && buf.capacity() <= max_cap)
+        .min_by_key(|(_, buf)| buf.capacity())
+        .or_else(|| {
+            pool.buffers
+                .iter()
+                .enumerate()
+                .filter(|(_, buf)| {
+                    buf.capacity() >= expected_len / 2 && buf.capacity() < expected_len
+                })
+                .max_by_key(|(_, buf)| buf.capacity())
+        })
+        .map(|(idx, _)| idx);
+    let mut buf = match idx {
+        Some(idx) => {
+            let buf = pool.buffers.swap_remove(idx);
+            pool.total_bytes -= buf.capacity();
+            buf
+        }
+        None => Vec::new(),
+    };
+    drop(pool);
+    if buf.capacity() < expected_len {
+        buf.reserve_exact(expected_len.saturating_add(expected_len / 16));
+    }
+    buf
+}
+
+async fn download_all(
+    mut byte_stream: ByteStream,
+    content_length_opt: Option<usize>,
+    pool_buffer: bool,
+) -> StorageResult<Bytes> {
+    let Some(first) = byte_stream
+        .try_next()
         .await
-        .map_err(byte_stream_to_storage_error)?;
-    // `AggregatedBytes::into_bytes` returns the underlying `Bytes` without copying when the body
-    // was received as a single segment, and concatenates into a fresh `Bytes` otherwise.
-    let bytes = aggregated.into_bytes();
-    crate::metrics::OBJECT_STORAGE_DOWNLOAD_NUM_BYTES.inc_by(bytes.len() as u64);
-    Ok(bytes)
+        .map_err(byte_stream_to_storage_error)?
+    else {
+        return Ok(Bytes::new());
+    };
+    let Some(second) = byte_stream
+        .try_next()
+        .await
+        .map_err(byte_stream_to_storage_error)?
+    else {
+        crate::metrics::OBJECT_STORAGE_DOWNLOAD_NUM_BYTES.inc_by(first.len() as u64);
+        return Ok(first);
+    };
+    let expected_len = content_length_opt
+        .unwrap_or(0)
+        .max(first.len() + second.len());
+    let mut buf = if pool_buffer && expected_len >= DOWNLOAD_POOL_MIN_CAPACITY {
+        take_pooled_download_buffer(expected_len)
+    } else {
+        Vec::with_capacity(expected_len)
+    };
+    buf.extend_from_slice(&first);
+    buf.extend_from_slice(&second);
+    while let Some(chunk) = byte_stream
+        .try_next()
+        .await
+        .map_err(byte_stream_to_storage_error)?
+    {
+        buf.extend_from_slice(&chunk);
+    }
+    crate::metrics::OBJECT_STORAGE_DOWNLOAD_NUM_BYTES.inc_by(buf.len() as u64);
+    if pool_buffer && buf.capacity() >= DOWNLOAD_POOL_MIN_CAPACITY {
+        Ok(Bytes::from_owner(PooledDownloadBuffer(buf)))
+    } else {
+        Ok(Bytes::from(buf))
+    }
 }
 
 /// Classifies a `ByteStream::collect` failure. The response headers were already received
@@ -1977,5 +2091,34 @@ mod tests {
             requests[0].headers().get("content-md5").is_none(),
             "Content-MD5 header must not be set for crc32c checksum algorithm"
         );
+    }
+
+    #[tokio::test]
+    async fn test_download_all_reuses_pooled_buffer() {
+        let half = DOWNLOAD_POOL_MIN_CAPACITY / 2 + 1024;
+        let chunk_a = Bytes::from(vec![b'a'; half]);
+        let chunk_b = Bytes::from(vec![b'b'; half]);
+        let make_stream = || {
+            let body = http_body_util::StreamBody::new(stream::iter([
+                Ok::<_, io::Error>(hyper::body::Frame::data(chunk_a.clone())),
+                Ok::<_, io::Error>(hyper::body::Frame::data(chunk_b.clone())),
+            ]));
+            ByteStream::from_body_1_x(body)
+        };
+
+        let first = download_all(make_stream(), Some(half * 2), true)
+            .await
+            .unwrap();
+        let first_ptr = first.as_ptr();
+        assert_eq!(first.len(), half * 2);
+        assert_eq!(&first[..half], chunk_a.as_ref());
+        assert_eq!(&first[half..], chunk_b.as_ref());
+        drop(first);
+
+        let second = download_all(make_stream(), Some(half * 2 + 512), true)
+            .await
+            .unwrap();
+        assert_eq!(second.len(), half * 2);
+        assert_eq!(second.as_ptr(), first_ptr);
     }
 }

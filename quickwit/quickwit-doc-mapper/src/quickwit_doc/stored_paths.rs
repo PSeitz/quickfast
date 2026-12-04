@@ -70,6 +70,14 @@ impl StoredPathTable {
             + self.seen_paths_hashes.capacity() * (std::mem::size_of::<u64>() + 1)
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.bytes.clear();
+        self.ranges.clear();
+        self.field_to_path.clear();
+        self.children.clear();
+        self.seen_paths_hashes.clear();
+    }
+
     /// Registers all stored top-level and nested JSON paths referenced by `bindings`.
     ///
     /// Skips re-walking documents whose `paths_hash` has already been registered in this flush
