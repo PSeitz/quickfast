@@ -21,6 +21,7 @@ use std::str::FromStr;
 
 use anyhow::bail;
 use itertools::Itertools;
+pub(crate) use quickwit_doc::MappingKeyCache;
 use serde_json::Value as JsonValue;
 use serde_json_borrow::{Map as BorrowedJsonMap, Value as BorrowedJsonValue};
 use tantivy::schema::{
@@ -456,11 +457,49 @@ impl NumVal for f64 {
 
 #[derive(Clone, Default)]
 pub(crate) struct MappingNode {
-    pub branches: rustc_hash::FxHashMap<String, MappingTree>,
-    branches_order: Vec<String>,
+    /// Dense tree node index assigned once when building the mapping tree (root = 0).
+    pub(super) node_id: u32,
+    pub(super) branches_vec: Vec<(String, MappingTree)>,
+    branch_indices: rustc_hash::FxHashMap<String, u32>,
 }
 
 impl MappingNode {
+    #[inline]
+    pub(super) fn branch_index(&self, field_name: &str) -> Option<u32> {
+        self.branch_indices.get(field_name).copied()
+    }
+
+    #[inline]
+    pub(super) fn branch_at(&self, index: u32) -> &MappingTree {
+        &self.branches_vec[index as usize].1
+    }
+
+    #[inline]
+    fn get_branch(&self, field_name: &str) -> Option<&MappingTree> {
+        let index = *self.branch_indices.get(field_name)?;
+        Some(&self.branches_vec[index as usize].1)
+    }
+
+    #[inline]
+    fn get_branch_mut(&mut self, field_name: &str) -> Option<&mut MappingTree> {
+        let index = *self.branch_indices.get(field_name)?;
+        Some(&mut self.branches_vec[index as usize].1)
+    }
+
+    fn contains_branch(&self, field_name: &str) -> bool {
+        self.branch_indices.contains_key(field_name)
+    }
+
+    fn assign_node_ids(&mut self, next_id: &mut u32) {
+        self.node_id = *next_id;
+        *next_id += 1;
+        for (_, child_tree) in &mut self.branches_vec {
+            if let MappingTree::Node(child_node) = child_tree {
+                child_node.assign_node_ids(next_id);
+            }
+        }
+    }
+
     /// Finds the field mapping type for a given field path in the mapping tree.
     /// Dots in `field_path_as_str` define the boundaries between field names.
     /// If a dot is part of a field name, it must be escaped with '\'.
@@ -471,7 +510,7 @@ impl MappingNode {
 
     fn internal_find_field_mapping_type(&self, field_path: &[String]) -> Option<FieldMappingType> {
         let (first_path_fragment, sub_field_path) = field_path.split_first()?;
-        let child_tree = self.branches.get(first_path_fragment)?;
+        let child_tree = self.get_branch(first_path_fragment)?;
         match (child_tree, sub_field_path.is_empty()) {
             (_, true) => Some(child_tree.clone().into()),
             (MappingTree::Leaf(_), false) => None,
@@ -497,7 +536,7 @@ impl MappingNode {
         field_path: &[String],
     ) -> Option<impl Iterator<Item = &'a mut MappingLeaf> + use<'a>> {
         let (first_path_fragment, sub_field_path) = field_path.split_first()?;
-        let child_tree = self.branches.get_mut(first_path_fragment)?;
+        let child_tree = self.get_branch_mut(first_path_fragment)?;
         match (child_tree, sub_field_path.is_empty()) {
             (MappingTree::Leaf(_), false) => None,
             (MappingTree::Node(child_node), false) => {
@@ -510,26 +549,27 @@ impl MappingNode {
 
     #[cfg(test)]
     pub fn num_fields(&self) -> usize {
-        self.branches.len()
+        self.branches_vec.len()
     }
 
     pub fn insert(&mut self, path: &str, node: MappingTree) {
-        self.branches_order.push(path.to_string());
-        self.branches.insert(path.to_string(), node);
+        if let Some(&existing_index) = self.branch_indices.get(path) {
+            self.branches_vec[existing_index as usize].1 = node;
+        } else {
+            let index = self.branches_vec.len() as u32;
+            self.branches_vec.push((path.to_string(), node));
+            self.branch_indices.insert(path.to_string(), index);
+        }
     }
 
     pub fn ordered_field_mapping_entries(&self) -> Vec<FieldMappingEntry> {
-        assert_eq!(self.branches.len(), self.branches_order.len());
-        let mut field_mapping_entries = Vec::new();
-        for field_name in &self.branches_order {
-            let child_tree = self.branches.get(field_name).expect("Missing field");
-            let field_mapping_entry = FieldMappingEntry {
+        self.branches_vec
+            .iter()
+            .map(|(field_name, child_tree)| FieldMappingEntry {
                 name: field_name.clone(),
                 mapping_type: child_tree.clone().into(),
-            };
-            field_mapping_entries.push(field_mapping_entry);
-        }
-        field_mapping_entries
+            })
+            .collect()
     }
 
     pub fn validate_from_json<'a>(
@@ -539,7 +579,7 @@ impl MappingNode {
         path: &mut Vec<&'a str>,
     ) -> Result<(), DocParsingError> {
         for (field_name, json_val) in json_obj.iter() {
-            if let Some(child_tree) = self.branches.get(field_name) {
+            if let Some(child_tree) = self.get_branch(field_name) {
                 path.push(field_name);
                 child_tree.validate_from_json(json_val, path, strict_mode)?;
                 path.pop();
@@ -558,7 +598,7 @@ impl MappingNode {
         field_path: &mut Vec<&'a str>,
         doc_json: &mut serde_json::Map<String, JsonValue>,
     ) {
-        for (field_name, field_mapping) in &self.branches {
+        for (field_name, field_mapping) in &self.branches_vec {
             field_path.push(field_name);
             field_mapping.populate_json(named_doc, field_path, doc_json);
             field_path.pop();
@@ -668,6 +708,8 @@ impl MappingTree {
 pub(crate) struct MappingNodeRoot {
     /// The root of a mapping tree
     pub field_mappings: MappingNode,
+    /// Total number of `MappingNode`s in the tree (used to size `MappingKeyCache`).
+    pub num_mapping_nodes: usize,
     /// The list of concatenate fields which includes the dynamic field
     pub concatenate_dynamic_fields: Vec<Field>,
 }
@@ -677,7 +719,11 @@ pub(crate) fn build_mapping_tree(
     schema: &mut SchemaBuilder,
 ) -> anyhow::Result<MappingNodeRoot> {
     let mut field_path = Vec::new();
-    build_mapping_tree_from_entries(entries, &mut field_path, schema)
+    let mut root = build_mapping_tree_from_entries(entries, &mut field_path, schema)?;
+    let mut next_node_id = 0u32;
+    root.field_mappings.assign_node_ids(&mut next_node_id);
+    root.num_mapping_nodes = next_node_id as usize;
+    Ok(root)
 }
 
 fn build_mapping_tree_from_entries<'a>(
@@ -693,7 +739,7 @@ fn build_mapping_tree_from_entries<'a>(
             concatenate_fields.push(entry);
         } else {
             field_path.push(&entry.name);
-            if mapping_node.branches.contains_key(&entry.name) {
+            if mapping_node.contains_branch(&entry.name) {
                 bail!("duplicated field definition `{}`", entry.name);
             }
             let (child_tree, mut dynamic_fields) =
@@ -709,7 +755,7 @@ fn build_mapping_tree_from_entries<'a>(
             unreachable!();
         };
         let name = &concatenate_field_entry.name;
-        if mapping_node.branches.contains_key(name) {
+        if mapping_node.contains_branch(name) {
             bail!("duplicated field definition `{}`", name);
         }
         let text_options: JsonObjectOptions = options.clone().into();
@@ -737,6 +783,7 @@ fn build_mapping_tree_from_entries<'a>(
     }
     Ok(MappingNodeRoot {
         field_mappings: mapping_node,
+        num_mapping_nodes: 0,
         concatenate_dynamic_fields,
     })
 }
@@ -989,6 +1036,7 @@ fn build_mapping_from_field_type<'a>(
             let MappingNodeRoot {
                 field_mappings,
                 concatenate_dynamic_fields,
+                ..
             } = build_mapping_tree_from_entries(
                 &entries.field_mappings,
                 field_path,

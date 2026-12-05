@@ -26,10 +26,18 @@ use super::{
 };
 
 /// Tantivy fields bound to original offsets, converted values, or the dynamic projection.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct FieldBindings {
     pub(super) values: Vec<(Field, Binding)>,
     pub(super) dynamic: Vec<DynamicEntry>,
+    last_field_id: u32,
+    is_sorted: bool,
+}
+
+impl Default for FieldBindings {
+    fn default() -> Self {
+        Self::with_capacity(0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,14 +114,33 @@ pub(super) fn next_dynamic_entry<'a>(
 
 impl FieldBindings {
     #[inline]
+    pub(crate) fn with_capacity(num_fields: usize) -> Self {
+        Self {
+            values: Vec::with_capacity(num_fields),
+            dynamic: Vec::new(),
+            last_field_id: 0,
+            is_sorted: true,
+        }
+    }
+
+    #[inline]
+    fn push_value(&mut self, field: Field, binding: Binding) {
+        let field_id = field.field_id();
+        if field_id < self.last_field_id {
+            self.is_sorted = false;
+        }
+        self.last_field_id = field_id;
+        self.values.push((field, binding));
+    }
+
+    #[inline]
     pub(crate) fn bind(&mut self, field: Field, offset: u32, is_json: bool) {
-        self.values
-            .push((field, Binding::Original { offset, is_json }));
+        self.push_value(field, Binding::Original { offset, is_json });
     }
 
     #[inline]
     pub(crate) fn bind_computed(&mut self, field: Field, value: ComputedLeaf) {
-        self.values.push((field, Binding::Computed(value)));
+        self.push_value(field, Binding::Computed(value));
     }
 
     #[inline]
@@ -146,12 +173,16 @@ impl FieldBindings {
 
     pub(crate) fn bind_dynamic(&mut self, field: Field) {
         if !self.dynamic.is_empty() {
-            self.values.push((field, Binding::Dynamic));
+            self.push_value(field, Binding::Dynamic);
         }
     }
 
+    #[inline]
     pub(crate) fn sort_by_field(&mut self) {
-        self.values.sort_by_key(|(field, _)| *field);
+        if !self.is_sorted {
+            self.values.sort_by_key(|(field, _)| *field);
+            self.is_sorted = true;
+        }
     }
 
     pub(crate) fn mem_usage(&self) -> usize {

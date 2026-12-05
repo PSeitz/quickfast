@@ -20,17 +20,17 @@
 //! - `TAG_I64` / `TAG_U64` / `TAG_F64`: tag + 8-byte LE payload (9 bytes)
 //! - `TAG_ARRAY` / `TAG_OBJECT`: tag + `len: u32` + `body_len: u32` + body bytes
 //!
-//! Object bodies store `len` `(key_id: u32, value)` entries sorted by `key_id`. Field names are
-//! literal (`a.b` is one key).
+//! Object bodies store `len` deduplicated `(key_id: u32, value)` entries (last occurrence wins).
+//! Field names are literal (`a.b` is one key).
 
 mod dictionary;
+mod json_scan;
 mod parse;
 mod stored_paths;
 mod tantivy_document;
 #[cfg(test)]
 mod tests;
 
-use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -363,7 +363,7 @@ pub(crate) fn decode_root_object(doc_bytes: &[u8]) -> QuickwitObject<'_> {
     }
 }
 
-/// Borrowed view of an encoded object whose fields are stored in `key_id` order.
+/// Borrowed view of an encoded object whose fields are deduplicated with last-occurrence-wins.
 #[derive(Clone, Copy, Debug)]
 pub struct QuickwitObject<'a> {
     body: &'a [u8],
@@ -392,29 +392,25 @@ impl<'a> QuickwitObject<'a> {
             .map(move |(key_id, _, _, value)| (dictionary.get_str(key_id), value))
     }
 
-    /// Iterates over `(key_id, value)` pairs in ascending `key_id` order.
+    /// Iterates over `(key_id, value)` pairs.
     #[inline]
     pub fn iter_ids(self) -> impl Iterator<Item = (u32, QuickwitValue<'a>)> + 'a {
         self.entries().map(|(key_id, _, _, value)| (key_id, value))
     }
 
     /// Looks up a field by its interned dictionary `key_id`.
-    /// Entries are stored in ascending `key_id` order, so lookup stops early once passed.
     #[inline]
     pub fn get_by_id(self, target_key_id: u32) -> Option<QuickwitValue<'a>> {
         let mut body = self.body;
         let mut offset = self.body_offset;
         while !body.is_empty() {
             let key_id = read_u32(body);
-            match key_id.cmp(&target_key_id) {
-                Ordering::Equal => return Some(decode_value(&body[4..], offset + 4).0),
-                Ordering::Greater => return None,
-                Ordering::Less => {
-                    let step = 4 + value_encoded_len(&body[4..]);
-                    body = &body[step..];
-                    offset += step as u32;
-                }
+            if key_id == target_key_id {
+                return Some(decode_value(&body[4..], offset + 4).0);
             }
+            let step = 4 + value_encoded_len(&body[4..]);
+            body = &body[step..];
+            offset += step as u32;
         }
         None
     }

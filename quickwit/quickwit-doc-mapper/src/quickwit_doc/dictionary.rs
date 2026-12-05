@@ -170,6 +170,27 @@ impl ByteDictionary {
         id
     }
 
+    #[inline]
+    pub(super) fn checkpoint(&self) -> (usize, usize) {
+        (self.ranges.len(), self.bytes.len())
+    }
+
+    #[cold]
+    pub(super) fn rollback(&mut self, (ranges_len, bytes_len): (usize, usize)) {
+        for id in (ranges_len as u32)..(self.ranges.len() as u32) {
+            let (start, end) = self.ranges[id as usize];
+            let hash = hash_bytes(&self.bytes[start as usize..end as usize]);
+            if let Ok(entry) = self
+                .key_lookup
+                .find_entry(hash, |&candidate| candidate == id)
+            {
+                entry.remove();
+            }
+        }
+        self.ranges.truncate(ranges_len);
+        self.bytes.truncate(bytes_len);
+    }
+
     /// Retained heap bytes across stored bytes, range index, and key lookup table.
     pub fn mem_usage(&self) -> usize {
         self.bytes.capacity()

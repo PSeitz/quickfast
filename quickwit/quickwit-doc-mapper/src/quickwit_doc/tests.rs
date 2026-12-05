@@ -578,3 +578,86 @@ fn quickwit_doc_dict_encoded_docstore_parity() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn direct_parser_escapes_numbers_nesting_and_mapping_cache() -> anyhow::Result<()> {
+    let mapper: DocMapper = serde_json::from_str("{}")?;
+    let (_, doc) = map_one(
+        &mapper,
+        r#"{"k\"\\\/\b\f\n\r\t":"a\tb\nc\u0041\uD83D\uDE00","a":1,"b":{"a":2,"c":{}},"a":3}"#,
+    )?;
+    let obj = root_obj(&doc);
+    let dict = &doc.data.dictionary;
+    assert!(matches!(
+        obj.get("k\"\\/\x08\x0c\n\r\t", dict),
+        Some(Leaf(QuickwitLeafValue::Str("a\tb\ncA😀")))
+    ));
+    assert!(matches!(
+        obj.get("a", dict),
+        Some(Leaf(QuickwitLeafValue::U64(3)))
+    ));
+    assert!(matches!(
+        obj.get_path(&["b".into(), "a".into()], dict),
+        Some(Leaf(QuickwitLeafValue::U64(2)))
+    ));
+
+    // Duplicate key spanning a nested object using the same key name must produce the same
+    // structure_hash and paths_hash as the deduplicated document.
+    let mut batch = QuickwitDocBatch::default();
+    batch.parse(br#"{"a":1,"b":{"a":2,"c":{}},"a":3}"#)?;
+    batch.parse(br#"{"a":3,"b":{"a":2,"c":{}}}"#)?;
+    assert_eq!(batch.docs[0].structure_hash, batch.docs[1].structure_hash);
+    assert_eq!(batch.docs[0].paths_hash, batch.docs[1].paths_hash);
+
+    // MappingKeyCache must invalidate cleanly when switching DocMapper instances or resetting
+    // the dictionary with take_data().
+    let mapper_a: DocMapper = serde_json::from_value(json!({
+        "mode": "strict",
+        "field_mappings": [{"name": "x", "type": "u64"}]
+    }))?;
+    let mapper_b: DocMapper = serde_json::from_value(json!({
+        "mode": "strict",
+        "field_mappings": [{"name": "y", "type": "text"}]
+    }))?;
+    let mut reuse_batch = QuickwitDocBatch::default();
+    reuse_batch.parse(br#"{"x":42}"#)?;
+    let mapped_a = reuse_batch.map_pending(&mapper_a);
+    assert!(mapped_a[0].1.is_ok());
+    reuse_batch.parse(br#"{"y":"ok"}"#)?;
+    let mapped_b = reuse_batch.map_pending(&mapper_b);
+    assert!(mapped_b[0].1.is_ok());
+    let _ = reuse_batch.take_data();
+    reuse_batch.parse(br#"{"y":"ok2"}"#)?;
+    assert!(reuse_batch.map_pending(&mapper_b)[0].1.is_ok());
+
+    // Invalid JSON inputs must be rejected without corrupting batch state.
+    let mut err_batch = QuickwitDocBatch::default();
+    for bad in [
+        &b"{\"a\":01}"[..],
+        b"{\"a\":-01}",
+        b"{\"a\":1.}",
+        b"{\"a\":1e}",
+        b"{\"a\":1e+}",
+        b"{\"a\":1e500}",
+        b"{\"a\":\"\x01\"}",
+        b"{\"a\":\"\\uD800\"}",
+        b"{\"a\":\"\\uDC00\"}",
+        b"{\"a\":\"\\uD800\\u0041\"}",
+        b"{\"a\":\"\\x\"}",
+        b"{\"a\":\xff}",
+        b"{\"a\":true,}",
+        b"{\"a\":[1,]}",
+    ] {
+        assert!(err_batch.parse(bad).is_err(), "{bad:?}");
+    }
+    let deep = format!(
+        "{}{}",
+        "{\"a\":".repeat(1030),
+        "1".to_string() + &"}".repeat(1030)
+    );
+    assert!(err_batch.parse(deep.as_bytes()).is_err());
+    // Batch remains usable after errors.
+    err_batch.parse(br#"{"ok":1}"#)?;
+    assert_eq!(err_batch.docs.len(), 1);
+    Ok(())
+}

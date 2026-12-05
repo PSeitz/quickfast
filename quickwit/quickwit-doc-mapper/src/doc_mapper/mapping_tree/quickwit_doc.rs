@@ -37,11 +37,92 @@ fn field_name(path: &[u32], leaf_key: u32, dictionary: &ByteDictionary) -> Strin
         .join(".")
 }
 
+const CACHE_UNRESOLVED: u32 = 0;
+const CACHE_NOT_FOUND: u32 = 1;
+const CACHE_BRANCH_OFFSET: u32 = 2;
+
+/// Per-dictionary cache mapping `(MappingNode::node_id, key_id)` to a direct branch index.
+///
+/// Must be cleared whenever the associated [`ByteDictionary`] is reset.
+#[derive(Default)]
+pub(crate) struct MappingKeyCache {
+    mapper_instance_id: u64,
+    // Indexed by `[node_id][key_id]`: 0 = unresolved, 1 = absent, 2 + idx = branch idx.
+    nodes: Vec<Vec<u32>>,
+}
+
+impl MappingKeyCache {
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.mapper_instance_id = 0;
+        for node_cache in &mut self.nodes {
+            node_cache.clear();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn prepare(&mut self, mapper_instance_id: u64, num_nodes: usize) {
+        if self.mapper_instance_id != mapper_instance_id {
+            self.mapper_instance_id = mapper_instance_id;
+            for node_cache in &mut self.nodes {
+                node_cache.clear();
+            }
+            if self.nodes.len() < num_nodes {
+                self.nodes.resize_with(num_nodes, Vec::new);
+            }
+        }
+    }
+
+    #[inline]
+    fn resolve<'a>(
+        &mut self,
+        node: &'a MappingNode,
+        key_id: u32,
+        dictionary: &ByteDictionary,
+    ) -> Option<&'a MappingTree> {
+        let node_cache = &mut self.nodes[node.node_id as usize];
+        let slot_idx = key_id as usize;
+        if let Some(&entry) = node_cache.get(slot_idx)
+            && entry != CACHE_UNRESOLVED
+        {
+            return (entry >= CACHE_BRANCH_OFFSET)
+                .then(|| node.branch_at(entry - CACHE_BRANCH_OFFSET));
+        }
+        self.resolve_cold(node, key_id, dictionary)
+    }
+
+    #[cold]
+    fn resolve_cold<'a>(
+        &mut self,
+        node: &'a MappingNode,
+        key_id: u32,
+        dictionary: &ByteDictionary,
+    ) -> Option<&'a MappingTree> {
+        let node_cache = &mut self.nodes[node.node_id as usize];
+        let slot_idx = key_id as usize;
+        if node_cache.len() <= slot_idx {
+            node_cache.resize(slot_idx + 1, CACHE_UNRESOLVED);
+        }
+        match node.branch_index(dictionary.get_str(key_id)) {
+            Some(branch_idx) => {
+                node_cache[slot_idx] = CACHE_BRANCH_OFFSET + branch_idx;
+                Some(node.branch_at(branch_idx))
+            }
+            None => {
+                node_cache[slot_idx] = CACHE_NOT_FOUND;
+                None
+            }
+        }
+    }
+}
+
 impl MappingNode {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::doc_mapper) fn map_tantivy_fields(
         &self,
         object: QuickwitObject<'_>,
         dictionary: &mut ByteDictionary,
+        key_cache: &mut MappingKeyCache,
         mode: ModeType,
         path: &mut Vec<u32>,
         bindings: &mut FieldBindings,
@@ -52,7 +133,7 @@ impl MappingNode {
             let entry_offset = offset;
             let value_offset = offset + 4;
             let val_slice = &body[4..];
-            let value_size = match self.branches.get(dictionary.get_str(key)) {
+            let value_size = match key_cache.resolve(self, key, dictionary) {
                 None if mode == ModeType::Strict => {
                     return Err(DocParsingError::NoSuchFieldInSchema(field_name(
                         path, key, dictionary,
@@ -83,8 +164,9 @@ impl MappingNode {
                                 path.push(key);
                                 let header = (mode == ModeType::Dynamic)
                                     .then(|| bindings.begin_dynamic_object(key));
-                                let res = node
-                                    .map_tantivy_fields(child, dictionary, mode, path, bindings);
+                                let res = node.map_tantivy_fields(
+                                    child, dictionary, key_cache, mode, path, bindings,
+                                );
                                 path.pop();
                                 res?;
                                 if let Some(header) = header {
@@ -120,14 +202,15 @@ impl MappingNode {
         &self,
         object: QuickwitObject<'_>,
         dictionary: &ByteDictionary,
+        key_cache: &mut MappingKeyCache,
         fields: &[Field],
         bindings: &mut FieldBindings,
     ) {
         for (key, _, value_offset, value) in object.entries() {
-            match (self.branches.get(dictionary.get_str(key)), value) {
+            match (key_cache.resolve(self, key, dictionary), value) {
                 (None, _) => bind_json_primitives(value, value_offset, fields, bindings),
                 (Some(MappingTree::Node(node)), QuickwitValue::Object(child)) => {
-                    node.concatenate_dynamic(child, dictionary, fields, bindings)
+                    node.concatenate_dynamic(child, dictionary, key_cache, fields, bindings)
                 }
                 _ => (),
             }

@@ -24,7 +24,7 @@ rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_json_borrow = { workspace = true }
-simd-json = { workspace = true }
+simdutf8 = { workspace = true }
 siphasher = { workspace = true }
 tantivy = { workspace = true }
 thiserror = { workspace = true }
