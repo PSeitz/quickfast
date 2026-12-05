@@ -24,14 +24,8 @@ use ulid::Ulid;
 
 const STAGED_BATCH_ZSTD_LEVEL: i32 = -1;
 
-struct StagedBatchCompressor {
-    compressor: zstd::bulk::Compressor<'static>,
-    serialized: Vec<u8>,
-    compressed: Vec<u8>,
-}
-
 thread_local! {
-    static STAGED_BATCH_COMPRESSOR: RefCell<Option<StagedBatchCompressor>> =
+    static STAGED_BATCH_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
         const { RefCell::new(None) };
     static STAGED_BATCH_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
         const { RefCell::new(None) };
@@ -79,51 +73,36 @@ impl CompressedBatch {
         documents: impl IntoIterator<Item: AsRef<[u8]>>,
         serialized_capacity_hint: usize,
     ) -> anyhow::Result<Self> {
-        STAGED_BATCH_COMPRESSOR.with(|cell| {
+        let mut serialized = Vec::with_capacity(serialized_capacity_hint);
+        let mut num_docs = 0u64;
+        for document in documents {
+            let document = document.as_ref();
+            let len = u32::try_from(document.len()).context("document exceeds u32 length")?;
+            serialized.extend_from_slice(&len.to_le_bytes());
+            serialized.extend_from_slice(document);
+            num_docs += 1;
+        }
+        ensure!(num_docs > 0, "empty document batch");
+        ensure!(serialized.len() <= u32::MAX as usize, "batch size overflow");
+        let uncompressed_num_bytes = serialized.len() as u64;
+        let max_len = BATCH_HEADER_LEN + zstd::zstd_safe::compress_bound(serialized.len());
+        ensure!(max_len <= u32::MAX as usize, "batch size overflow");
+        let mut data = vec![0u8; max_len];
+        data[..8].copy_from_slice(&num_docs.to_le_bytes());
+        data[8..16].copy_from_slice(&uncompressed_num_bytes.to_le_bytes());
+        let compressed_len = STAGED_BATCH_COMPRESSOR.with(|cell| -> io::Result<usize> {
             let mut slot = cell.borrow_mut();
-            let state = match slot.as_mut() {
-                Some(state) => state,
-                None => slot.insert(StagedBatchCompressor {
-                    compressor: zstd::bulk::Compressor::new(STAGED_BATCH_ZSTD_LEVEL)?,
-                    serialized: Vec::new(),
-                    compressed: Vec::new(),
-                }),
+            let compressor = match slot.as_mut() {
+                Some(compressor) => compressor,
+                None => slot.insert(zstd::bulk::Compressor::new(STAGED_BATCH_ZSTD_LEVEL)?),
             };
-            state.serialized.clear();
-            state.serialized.reserve(serialized_capacity_hint);
-            let mut num_docs = 0u64;
-            for document in documents {
-                let document = document.as_ref();
-                let len = u32::try_from(document.len()).context("document exceeds u32 length")?;
-                state.serialized.extend_from_slice(&len.to_le_bytes());
-                state.serialized.extend_from_slice(document);
-                num_docs += 1;
-            }
-            ensure!(num_docs > 0, "empty document batch");
-            ensure!(
-                state.serialized.len() <= u32::MAX as usize,
-                "batch size overflow"
-            );
-            let uncompressed_num_bytes = state.serialized.len() as u64;
-            let bound = zstd::zstd_safe::compress_bound(state.serialized.len());
-            ensure!(
-                BATCH_HEADER_LEN + bound <= u32::MAX as usize,
-                "batch size overflow"
-            );
-            state.compressed.clear();
-            state.compressed.reserve(bound);
-            let compressed_len = state
-                .compressor
-                .compress_to_buffer(&state.serialized, &mut state.compressed)?;
-            let mut data = Vec::with_capacity(BATCH_HEADER_LEN + compressed_len);
-            data.extend_from_slice(&num_docs.to_le_bytes());
-            data.extend_from_slice(&uncompressed_num_bytes.to_le_bytes());
-            data.extend_from_slice(&state.compressed[..compressed_len]);
-            Ok(Self {
-                num_docs,
-                uncompressed_num_bytes,
-                data,
-            })
+            compressor.compress_to_buffer(&serialized, &mut data[BATCH_HEADER_LEN..])
+        })?;
+        data.truncate(BATCH_HEADER_LEN + compressed_len);
+        Ok(Self {
+            num_docs,
+            uncompressed_num_bytes,
+            data,
         })
     }
 
@@ -151,36 +130,31 @@ pub(super) struct DecodedBatch {
 }
 
 impl DecodedBatch {
-    #[cfg(test)]
     pub(super) fn decode(payload: &[u8]) -> anyhow::Result<Self> {
-        let mut batch = Self::default();
-        batch.decode_into(payload)?;
-        Ok(batch)
-    }
-
-    pub(super) fn decode_into(&mut self, payload: &[u8]) -> anyhow::Result<()> {
-        self.data.clear();
-        self.offset = 0;
-        self.num_docs = 0;
         let (header, compressed) = payload
             .split_at_checked(BATCH_HEADER_LEN)
             .context("incomplete batch header")?;
         let num_docs = u64::from_le_bytes(header[..8].try_into().unwrap());
         let decoded_len = u64::from_le_bytes(header[8..16].try_into().unwrap()) as usize;
-        self.data.reserve(decoded_len);
-        let written = STAGED_BATCH_DECOMPRESSOR
-            .with(|cell| -> io::Result<usize> {
+        let data = STAGED_BATCH_DECOMPRESSOR
+            .with(|cell| -> io::Result<Vec<u8>> {
                 let mut slot = cell.borrow_mut();
                 let decompressor = match slot.as_mut() {
                     Some(decompressor) => decompressor,
                     None => slot.insert(zstd::bulk::Decompressor::new()?),
                 };
-                decompressor.decompress_to_buffer(compressed, &mut self.data)
+                decompressor.decompress(compressed, decoded_len)
             })
             .context("failed to decompress batch")?;
-        ensure!(written == decoded_len, "batch decompressed size mismatch");
-        self.num_docs = num_docs;
-        Ok(())
+        ensure!(
+            data.len() == decoded_len,
+            "batch decompressed size mismatch"
+        );
+        Ok(Self {
+            data,
+            offset: 0,
+            num_docs,
+        })
     }
 
     #[inline]
@@ -260,11 +234,7 @@ fn read_metadata(reader: &mut impl Read) -> anyhow::Result<(IndexUid, bool)> {
 
 // Only this outer framing layer may report UnexpectedEof during V2 recovery.
 // Complete records with malformed compressed contents must never be truncated.
-fn read_record(
-    reader: &mut impl Read,
-    remaining_bytes: u64,
-    payload: &mut Vec<u8>,
-) -> io::Result<()> {
+fn read_record(reader: &mut impl Read, remaining_bytes: u64) -> io::Result<Vec<u8>> {
     let len = read_length(reader)?;
     if u64::from(len) + FRAME_OVERHEAD > remaining_bytes {
         return Err(io::Error::new(
@@ -272,17 +242,10 @@ fn read_record(
             "input record exceeds file size",
         ));
     }
-    let len = len as usize;
-    payload.clear();
-    payload.reserve(len);
-    let num_read = reader.take(len as u64).read_to_end(payload)?;
-    if num_read != len {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "failed to fill whole buffer",
-        ));
-    }
-    check_payload_crc(reader, crc32fast::hash(payload))
+    let mut payload = vec![0u8; len as usize];
+    reader.read_exact(&mut payload)?;
+    check_payload_crc(reader, crc32fast::hash(&payload))?;
+    Ok(payload)
 }
 
 /// Reads a finished input from disk or memory, checking its size, index incarnation, and checksums.
@@ -291,7 +254,6 @@ pub struct DocumentFileReader<R = BufReader<File>> {
     reader: R,
     remaining_bytes: u64,
     compressed: bool,
-    record_buf: Vec<u8>,
     batch: DecodedBatch,
 }
 
@@ -316,7 +278,6 @@ impl<R: Read + Seek> DocumentFileReader<R> {
             reader,
             remaining_bytes,
             compressed,
-            record_buf: Vec::new(),
             batch: DecodedBatch::default(),
         })
     }
@@ -330,13 +291,13 @@ impl<R: Read + Seek> DocumentFileReader<R> {
         if self.remaining_bytes == 0 {
             return Ok(None);
         }
-        read_record(&mut self.reader, self.remaining_bytes, &mut self.record_buf)?;
-        self.remaining_bytes -= record_size(self.record_buf.len());
+        let payload = read_record(&mut self.reader, self.remaining_bytes)?;
+        self.remaining_bytes -= record_size(payload.len());
         if self.compressed {
-            self.batch.decode_into(&self.record_buf)?;
+            self.batch = DecodedBatch::decode(&payload)?;
             Ok(self.batch.next_document())
         } else {
-            std::mem::swap(&mut self.batch.data, &mut self.record_buf);
+            self.batch.data = payload;
             self.batch.offset = 0;
             Ok(Some(&self.batch.data))
         }
@@ -382,16 +343,14 @@ pub(super) fn recover(
     let mut valid_end = reader.stream_position()?;
     let mut uncompressed_num_bytes = 0u64;
     let mut num_docs = 0;
-    let mut record_buf = Vec::new();
-    let mut batch = DecodedBatch::default();
     while valid_end < file_len {
         let record = if compressed {
-            read_record(&mut reader, file_len - valid_end, &mut record_buf).and_then(|()| {
-                batch.decode_into(&record_buf).map_err(|error| {
+            read_record(&mut reader, file_len - valid_end).and_then(|payload| {
+                let batch = DecodedBatch::decode(&payload).map_err(|error| {
                     invalid_data(&format!("invalid compressed batch: {error:#}"))
                 })?;
                 Ok((
-                    record_size(record_buf.len()),
+                    record_size(payload.len()),
                     batch.data.len() as u64,
                     batch.num_docs,
                 ))

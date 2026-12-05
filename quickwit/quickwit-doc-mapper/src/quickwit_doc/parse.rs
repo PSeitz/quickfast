@@ -187,14 +187,6 @@ impl QuickwitDocBatch {
         self.prev_key_ids.clear();
         Arc::new(std::mem::take(&mut self.data))
     }
-
-    /// Reclaims allocations from a finalized [`QuickwitDocData`] when no other references remain.
-    pub fn recycle_data(&mut self, data: Arc<QuickwitDocData>) {
-        if let Ok(mut data) = Arc::try_unwrap(data) {
-            data.clear();
-            self.data = data;
-        }
-    }
 }
 
 struct TapeEncoder<'a, 'b> {

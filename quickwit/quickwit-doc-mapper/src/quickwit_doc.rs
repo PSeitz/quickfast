@@ -117,12 +117,6 @@ impl QuickwitDocData {
             + self.nodes.mem_usage()
             + self.stored_paths.mem_usage()
     }
-
-    pub(crate) fn clear(&mut self) {
-        self.dictionary.clear();
-        self.nodes.clear();
-        self.stored_paths.clear();
-    }
 }
 
 /// A parsed and mapped document living inside a [`QuickwitDocData`], without an `Arc` handle.

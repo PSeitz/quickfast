@@ -129,7 +129,7 @@ impl AppendRequest {
                 } else {
                     Some(CompressedBatch::new_with_hint(
                         batch.doc_slices().map(|(_, document)| document),
-                        batch.num_bytes() + batch.num_docs() * 4,
+                        batch.num_bytes(),
                     )?)
                 };
                 Ok((compressed, failures))

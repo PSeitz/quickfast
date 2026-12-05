@@ -20,7 +20,7 @@ use rustc_hash::FxHasher;
 
 use super::{len_prefix_size, read_len_prefixed, write_len_prefixed};
 
-const SLAB_BITS: u32 = 22;
+const SLAB_BITS: u32 = 25;
 const SLAB_SIZE: usize = 1 << SLAB_BITS;
 const SLAB_MASK: u32 = (SLAB_SIZE - 1) as u32;
 const INITIAL_SLAB_CAPACITY: usize = 4 * 1024;
@@ -40,11 +40,10 @@ impl Default for SlabSlice {
     }
 }
 
-/// Append-only store of contiguous byte slices across 4 MiB slabs.
+/// Append-only store of contiguous byte slices across 32 MiB slabs.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ByteSlabs {
     slabs: Vec<Vec<u8>>,
-    spare_slabs: Vec<Vec<u8>>,
     total_len: usize,
 }
 
@@ -55,18 +54,12 @@ impl ByteSlabs {
         }
         let encoded_len = len_prefix_size(bytes.len()) + bytes.len();
         if !matches!(self.slabs.last(), Some(last) if last.len() + encoded_len <= SLAB_SIZE) {
-            let slab = match self.spare_slabs.pop() {
-                Some(slab) => slab,
-                None => {
-                    let cap = if self.slabs.is_empty() {
-                        encoded_len.max(INITIAL_SLAB_CAPACITY)
-                    } else {
-                        SLAB_SIZE.max(encoded_len)
-                    };
-                    Vec::with_capacity(cap)
-                }
+            let cap = if self.slabs.is_empty() {
+                encoded_len.max(INITIAL_SLAB_CAPACITY)
+            } else {
+                SLAB_SIZE.max(encoded_len)
             };
-            self.slabs.push(slab);
+            self.slabs.push(Vec::with_capacity(cap));
         }
         let slab_idx = self.slabs.len() - 1;
         let slab = &mut self.slabs[slab_idx];
@@ -94,16 +87,6 @@ impl ByteSlabs {
     #[inline]
     pub(crate) fn mem_usage(&self) -> usize {
         self.total_len + self.slabs.capacity() * std::mem::size_of::<Vec<u8>>()
-    }
-
-    pub(crate) fn clear(&mut self) {
-        for mut slab in self.slabs.drain(..) {
-            if slab.capacity() <= SLAB_SIZE {
-                slab.clear();
-                self.spare_slabs.push(slab);
-            }
-        }
-        self.total_len = 0;
     }
 }
 
@@ -193,12 +176,6 @@ impl ByteDictionary {
             + self.ranges.capacity() * std::mem::size_of::<(u32, u32)>()
             + self.key_lookup.allocation_size()
     }
-
-    pub(crate) fn clear(&mut self) {
-        self.bytes.clear();
-        self.ranges.clear();
-        self.key_lookup.clear();
-    }
 }
 
 #[cfg(test)]
@@ -210,8 +187,8 @@ fn test_byte_slabs_rollover_and_oversized() {
     assert_eq!(slabs.append(b""), SlabSlice::default());
 
     let short = slabs.append(b"short");
-    let chunk_a = vec![0xAA; SLAB_SIZE / 2 + 1024];
-    let chunk_b = vec![0xBB; SLAB_SIZE / 2 + 1024];
+    let chunk_a = vec![0xAA; 20 * 1024 * 1024];
+    let chunk_b = vec![0xBB; 20 * 1024 * 1024];
     let oversized = vec![0xCC; SLAB_SIZE + 1];
     let slice_a = slabs.append(&chunk_a);
     let slice_b = slabs.append(&chunk_b);
@@ -229,9 +206,4 @@ fn test_byte_slabs_rollover_and_oversized() {
     assert_eq!(slabs.get(slice_b), chunk_b.as_slice());
     assert_eq!(slabs.get(slice_big), oversized.as_slice());
     assert_eq!(slabs.get(slice_tail), b"x");
-
-    slabs.clear();
-    assert_eq!(slabs.spare_slabs.len(), 3);
-    let reused = slabs.append(b"reused");
-    assert_eq!(slabs.get(reused), b"reused");
 }
