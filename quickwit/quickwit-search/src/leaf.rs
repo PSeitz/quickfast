@@ -506,9 +506,6 @@ async fn warm_up_automatons(
     priority: Priority,
 ) -> crate::Result<WarmedHits> {
     let predicate_cache = &predicate_cache;
-    let tantivy_executor: tantivy::Executor =
-        quickwit_common::thread_pool::get_underlying_rayon_thread_pool().into();
-    let tantivy_executor = &tantivy_executor;
     let mut warm_up_futures = Vec::new();
     let cpu_intensive_executor = |task| async move {
         crate::search_thread_pool()
@@ -577,7 +574,7 @@ async fn warm_up_automatons(
                             automaton,
                             &required_substrings,
                             max_doc,
-                            tantivy_executor,
+                            cpu_intensive_executor,
                         )
                         .await
                         .map_err(|error| {

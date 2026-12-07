@@ -198,7 +198,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -209,7 +209,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2939,7 +2939,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4227,7 +4227,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4339,7 +4339,7 @@ dependencies = [
 [[package]]
 name = "jitexpr"
 version = "0.1.0"
-source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#3a9550a54ae80a4a78a5ceec34298e92c74abef3"
+source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#1b225d7a25d590a81db18f277299452e74c68d66"
 dependencies = [
  "cranelift",
  "cranelift-jit",
@@ -5108,7 +5108,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5682,7 +5682,7 @@ checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
 [[package]]
 name = "ownedbytes"
 version = "0.9.0"
-source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#3a9550a54ae80a4a78a5ceec34298e92c74abef3"
+source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#1b225d7a25d590a81db18f277299452e74c68d66"
 dependencies = [
  "stable_deref_trait",
 ]
@@ -7668,7 +7668,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8406,7 +8406,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8474,7 +8474,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8696,7 +8696,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9197,7 +9197,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9454,7 +9454,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "psm",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9664,7 +9664,7 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 [[package]]
 name = "tantivy"
 version = "0.27.0"
-source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#3a9550a54ae80a4a78a5ceec34298e92c74abef3"
+source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#1b225d7a25d590a81db18f277299452e74c68d66"
 dependencies = [
  "aho-corasick",
  "arc-swap",
@@ -9724,7 +9724,7 @@ dependencies = [
 [[package]]
 name = "tantivy-bitpacker"
 version = "0.27.0"
-source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#3a9550a54ae80a4a78a5ceec34298e92c74abef3"
+source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#1b225d7a25d590a81db18f277299452e74c68d66"
 dependencies = [
  "bitpacking",
 ]
@@ -9732,7 +9732,7 @@ dependencies = [
 [[package]]
 name = "tantivy-columnar"
 version = "0.27.0"
-source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#3a9550a54ae80a4a78a5ceec34298e92c74abef3"
+source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#1b225d7a25d590a81db18f277299452e74c68d66"
 dependencies = [
  "downcast-rs",
  "fastdivide",
@@ -9748,7 +9748,7 @@ dependencies = [
 [[package]]
 name = "tantivy-common"
 version = "0.27.0"
-source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#3a9550a54ae80a4a78a5ceec34298e92c74abef3"
+source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#1b225d7a25d590a81db18f277299452e74c68d66"
 dependencies = [
  "async-trait",
  "byteorder",
@@ -9785,7 +9785,7 @@ dependencies = [
 [[package]]
 name = "tantivy-query-grammar"
 version = "0.27.0"
-source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#3a9550a54ae80a4a78a5ceec34298e92c74abef3"
+source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#1b225d7a25d590a81db18f277299452e74c68d66"
 dependencies = [
  "fnv",
  "nom 7.1.3",
@@ -9797,7 +9797,7 @@ dependencies = [
 [[package]]
 name = "tantivy-sstable"
 version = "0.27.0"
-source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#3a9550a54ae80a4a78a5ceec34298e92c74abef3"
+source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#1b225d7a25d590a81db18f277299452e74c68d66"
 dependencies = [
  "futures-util",
  "itertools 0.14.0",
@@ -9810,7 +9810,7 @@ dependencies = [
 [[package]]
 name = "tantivy-stacker"
 version = "0.27.0"
-source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#3a9550a54ae80a4a78a5ceec34298e92c74abef3"
+source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#1b225d7a25d590a81db18f277299452e74c68d66"
 dependencies = [
  "murmurhash32",
  "tantivy-common",
@@ -9819,7 +9819,7 @@ dependencies = [
 [[package]]
 name = "tantivy-tokenizer-api"
 version = "0.7.0"
-source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#3a9550a54ae80a4a78a5ceec34298e92c74abef3"
+source = "git+https://github.com/PSeitz/tantivy?branch=quickfast#1b225d7a25d590a81db18f277299452e74c68d66"
 dependencies = [
  "serde",
 ]
@@ -9840,7 +9840,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.5",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9849,7 +9849,7 @@ version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8c27177b12a6399ffc08b98f76f7c9a1f4fe9fc967c784c5a071fa8d93cf7e1"
 dependencies = [
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

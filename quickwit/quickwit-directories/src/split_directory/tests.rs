@@ -354,13 +354,13 @@ async fn test_automaton_bitset_bypasses_short_lived_cache_and_memory_budget() ->
         .reserve_memory(budget_bytes - reserver.reserved())
         .await
         .unwrap();
-    let executor = tantivy::Executor::single_thread();
+    let executor = |task: Box<dyn FnOnce() -> io::Result<()> + Send>| async move { task() };
     let subset_bitset = inverted_index
-        .create_bitset_for_automaton(Regex::new("a|z").unwrap(), segment.max_doc(), &executor)
+        .create_bitset_for_automaton(Regex::new("a|z").unwrap(), segment.max_doc(), executor)
         .await?;
     assert!(subset_bitset.len() == 2 && subset_bitset.contains(0) && subset_bitset.contains(2));
     let all_docs_bitset = inverted_index
-        .create_bitset_for_automaton(AlwaysMatch, segment.max_doc(), &executor)
+        .create_bitset_for_automaton(AlwaysMatch, segment.max_doc(), executor)
         .await?;
     assert_eq!(all_docs_bitset.len(), 3);
     assert_eq!(
