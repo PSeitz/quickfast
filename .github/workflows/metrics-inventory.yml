@@ -62,7 +62,7 @@ jobs:
           RUST_CHANNEL=$(sed -n 's/^channel = "\(.*\)"/\1/p' quickwit/rust-toolchain.toml)
           echo "channel=$RUST_CHANNEL" >> $GITHUB_OUTPUT
           echo "RUSTUP_TOOLCHAIN=$RUST_CHANNEL" >> $GITHUB_ENV
-      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         if: github.event_name == 'workflow_dispatch' || steps.modified.outputs.metrics == 'true'
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
